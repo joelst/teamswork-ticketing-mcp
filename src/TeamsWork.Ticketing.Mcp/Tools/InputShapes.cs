@@ -6,7 +6,7 @@ namespace TeamsWork.Ticketing.Mcp.Tools;
 
 /// <summary>
 /// The inputs of the tools as they are listed. The SDK writes a schema from each tool's parameters, and binds calls by
-/// it; clients are given a plainer one, which is a third smaller and says the same:
+/// it; clients are given a plainer one, which is about a fifth smaller and says the same:
 /// <list type="bullet">
 ///   <item>every type is a single one. An optional input is generated as ["string","null"], and Copilot Studio cuts a
 ///   schema short at a list of types (https://learn.microsoft.com/microsoft-copilot-studio/mcp-troubleshooting). Not being

@@ -136,6 +136,19 @@ public sealed class AgentOutputTests
         Assert.Contains(logged, Assert.Single(host.Log.Entries, e => e.Category == ExpectedToolErrors.LogCategory).Message, StringComparison.Ordinal);
     }
 
+    // Looking up a number can take many requests, so several numbers share what one may take.
+    [Fact]
+    public async Task Number_lookups_share_one_budget()
+    {
+        await using ToolHost host = await ToolHost.StartAsync(Desk, new() { ["Ticketing:MaxScanTickets"] = "100" });
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", """{"tickets":["401","402","403","404","405"]}""");
+
+        Assert.True(error, text);
+        Assert.Contains("before the lookups for this batch", text, StringComparison.Ordinal);
+        Assert.InRange(host.Requests.Count, 1, 4);
+    }
+
     // ---- Results without what no tool takes -------------------------------------------------------------------------
 
     [Fact]

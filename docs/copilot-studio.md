@@ -53,5 +53,6 @@ saying the technician is on the way"* → the agent calls
 | 401 when the connector calls the server | Token audience is not the server app. Check Resource URL / scope use the **server** client ID, not the connector's. |
 | 403 | Token lacks `access_as_user`. Grant admin consent on the connector app's API permission. |
 | "Neither scope or roles claim was found" | Same as above. |
+| A tool's inputs are missing or cut short | Copilot Studio [truncates an input schema](https://learn.microsoft.com/microsoft-copilot-studio/mcp-troubleshooting) at a type that is a list of types, which servers built before December 2026 have on every optional input. Update the server; the agent's tool list refreshes within 12 to 24 hours. |
 | Consent loop / AADSTS65001 | Admin consent missing for connector → server permission. Run the script again or grant consent in the portal. |
 | Writes attributed to the service account | Token is app-only (client credentials). Use OAuth with user sign-in, not client credentials. |

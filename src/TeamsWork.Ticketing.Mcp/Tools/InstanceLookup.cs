@@ -433,7 +433,7 @@ internal sealed partial class InstanceLookup
                 0 => throw Miss($"'{paramName}[{index}].text' '{text}' isn't a tag in any category. list_tag_categories lists them."),
                 _ => throw new McpException(
                     $"'{paramName}[{index}].text' '{text}' is a tag in more than one category ({string.Join(", ", owners.Select(c => c.Text ?? c.Id))}); " +
-                    $"write it as {string.Join(" or ", owners.Select(c => $"'{c.Text ?? c.Id}: {text}'"))}."),
+                    $"write it with the category you mean, as in '{owners[0].Text ?? owners[0].Id}: {text}'."),
             };
         }
 

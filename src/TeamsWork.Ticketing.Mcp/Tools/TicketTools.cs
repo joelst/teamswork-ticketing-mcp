@@ -41,7 +41,8 @@ public sealed class TicketTools
     [McpServerTool(Name = "list_tickets", Title = "List tickets", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description(
         "Search and list tickets, newest first by default, with filters, sorting and paging. Rows are summaries; 'select' adds " +
-        "fields such as description, and get_ticket_brief has everything. For someone's queue use get_queue.")]
+        "fields such as description, and get_ticket_brief has everything. Can't filter by person: for anyone's tickets, the team's or " +
+        "the unassigned ones, call get_queue instead of paging through this.")]
     public Task<string> ListTickets(
         [Description("Full-text search across ticket content.")] string? search = null,
         [Description("Exact ticket title.")] string? title = null,

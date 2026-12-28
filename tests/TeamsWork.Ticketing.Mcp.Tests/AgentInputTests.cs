@@ -220,7 +220,7 @@ public sealed class AgentInputTests
     }
 
     [Theory]
-    [InlineData("""["VPN"]""", "write it as 'Network: VPN' or 'Access: VPN'")]
+    [InlineData("""["VPN"]""", "more than one category (Network, Access); write it with the category you mean, as in 'Network: VPN'")]
     [InlineData("""["Network: Badge"]""", "'Badge' is not a tag in category 'Network'")]
     [InlineData("""["Printer: Toner"]""", "'Printer: Toner' isn't a tag in any category")]
     public async Task A_tag_that_is_not_certain_is_refused(string tags, string expected)
@@ -357,7 +357,7 @@ public sealed class AgentInputTests
         IList<McpClientTool> tools = await host.Client.ListToolsAsync(cancellationToken: Ct);
         int bytes = tools.Sum(t => Encoding.UTF8.GetByteCount(t.Name + t.Description + t.ProtocolTool.InputSchema.GetRawText()));
 
-        Assert.True(bytes < 24_000, $"the names, descriptions and inputs of the tools take {bytes} bytes");
+        Assert.True(bytes < 22_000, $"the names, descriptions and inputs of the tools take {bytes} bytes");
     }
 
     // ---- Arguments of the wrong type --------------------------------------------------------------------------------

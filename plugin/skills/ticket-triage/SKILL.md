@@ -8,7 +8,7 @@ description: |
 license: MIT
 metadata:
   author: TeamsWork Ticketing MCP
-  version: "2.0.1"
+  version: "2.1.0"
 ---
 
 # Ticket triage
@@ -34,11 +34,11 @@ From the TeamsWork Ticketing connector: `list_tickets`, `get_queue`, `get_ticket
      `count_tickets` with `groupBy: assignee` also shows how many are "(unassigned)".
    - If `continuationToken` comes back, there are more; say how many you looked at and offer to continue.
 
-2. **Read each ticket.** Call `get_ticket_brief` for its details, recent activity and attachments in one call.
-   Don't propose anything from the title alone. Work through at most five tickets, then show those proposals before
-   reading more: this call and the duplicate check below use up to four Ticketing API requests each, and a hosted
-   server normally allows each user 50 a minute. If a call says your share of the quota is used up, wait a minute rather than trying
-   the remaining tickets one by one.
+2. **Read the tickets, up to five in one call.** Call `get_ticket_brief` with their numbers in `tickets` for their
+   details, recent activity and attachments. Don't propose anything from the title alone. Show the proposals for those
+   five before reading more: each ticket takes about three Ticketing API requests here and up to four for the duplicate
+   check below, and a hosted server normally allows each user 50 a minute. If the result has `notReached`, or a call says
+   your share of the quota is used up, wait a minute before reading the rest.
 
 3. **Check for duplicates.** Call `find_similar_tickets` with the ticket's title. A match with a high score about
    the same problem is a likely duplicate: say so, and propose commenting on the older ticket rather than working

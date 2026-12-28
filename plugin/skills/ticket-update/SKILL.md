@@ -10,7 +10,7 @@ description: |
 license: MIT
 metadata:
   author: TeamsWork Ticketing MCP
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # Ticket updates
@@ -64,7 +64,8 @@ resolution (`fixed`, `cannotResolve` or `cancelled`) if the user didn't say.
 `section: assignees`). Use their email; if the user gives a name that matches more than one person, ask which.
 
 **Fields** (`update_ticket`). Pass only the fields that change. `expectedDate` is a plain YYYY-MM-DD date. To add or
-remove a tag, use `addTags` or `removeTags`, which keep the ticket's other tags; `tags` replaces the whole list.
+remove a tag, use `addTags` or `removeTags` with its text, which keep the ticket's other tags; `tags` replaces the
+whole list. When two categories have a tag with the same text, write it as `Category: Tag`.
 Custom fields are keyed by their title or ID from `get_instance` (`section: customFields`).
 
 **Links** (`add_ticket_link_attachments`). Up to 20 links per call, each with a URL and a caption, plus an optional
