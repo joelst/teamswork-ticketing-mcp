@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using TeamsWork.Ticketing.Mcp.Observability;
+using TeamsWork.Ticketing.Mcp.Ticketing;
 using TeamsWork.Ticketing.Mcp.Ticketing.Models;
 using TeamsWork.Ticketing.Mcp.Tools;
 
@@ -19,7 +20,10 @@ public sealed class AgentOutputTests
         int.Parse(request.RequestUri!.AbsolutePath.Split("/tickets/")[1].Split('/')[0][^12..], System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>A help desk with tickets 1 to 9, whose other numbers don't exist.</summary>
-    private static HttpResponseMessage? Desk(HttpRequestMessage request)
+    private static HttpResponseMessage? Desk(HttpRequestMessage request) => DeskOf(request, 9, deleted: 0);
+
+    /// <summary>A help desk with tickets 1 to <paramref name="newest"/>, but for one that was deleted.</summary>
+    private static HttpResponseMessage? DeskOf(HttpRequestMessage request, int newest, int deleted)
     {
         string path = request.RequestUri!.AbsolutePath;
         if (path.EndsWith("/tickets", StringComparison.Ordinal))
@@ -27,9 +31,9 @@ public sealed class AgentOutputTests
             // Newest first, a page at a time, as a number lookup reads them.
             Dictionary<string, string> query = TestFactory.Query(request.RequestUri);
             int Given(string name, int otherwise) => query.TryGetValue(name, out string? value) ? int.Parse(value, System.Globalization.CultureInfo.InvariantCulture) : otherwise;
-            IEnumerable<string> rows = Enumerable.Range(1, 9).Reverse().Where(n => !query.ContainsKey("search") || Given("search", 0) == n)
+            IEnumerable<string> rows = Enumerable.Range(1, newest).Reverse().Where(n => n != deleted && (!query.ContainsKey("search") || Given("search", 0) == n))
                 .Skip(Given("offset", 0)).Take(Given("limit", 10)).Select(n => $$"""{"id":"{{Id(n)}}","ticketNo":{{n}},"title":"T{{n}}","status":"Open"}""");
-            return ToolHost.Ok($$"""{"items":[{{string.Join(',', rows)}}],"itemCount":9}""");
+            return ToolHost.Ok($$"""{"items":[{{string.Join(',', rows)}}],"itemCount":{{newest}}}""");
         }
 
         if (!path.Contains("/tickets/", StringComparison.Ordinal))
@@ -38,7 +42,7 @@ public sealed class AgentOutputTests
         }
 
         int number = NumberIn(request);
-        return number > 9 ? FakeHttpHandler.Json(HttpStatusCode.NotFound, "{}")
+        return number > newest || number == deleted ? FakeHttpHandler.Json(HttpStatusCode.NotFound, "{}")
             : path.EndsWith("/activities", StringComparison.Ordinal)
                 ? ToolHost.Ok($$"""{"items":[{{string.Join(',', Enumerable.Range(1, 6).Select(n => $$$"""{"id":"a{{{n}}}","action":"commented","comment":"Reply {{{n}}}\nFrom: Pat <pat@example.test>\nSent: Monday, January 5, 2026 9:00 AM\nTo: Help\nSubject: x\n\nolder","createdOn":"2026-01-0{{{n}}}T00:00:00Z","user":{"id":"p","name":"Pat","email":"pat@example.test"}}"""))}}]}""")
             : path.EndsWith("/attachments", StringComparison.Ordinal) ? ToolHost.Ok("""{"items":[{"id":"file-1","filename":"log.txt"}]}""")
@@ -122,6 +126,7 @@ public sealed class AgentOutputTests
     [Theory]
     [InlineData("""{"tickets":["404","405"]}""", "no ticket number 405", "refused the call")]
     [InlineData("""{"ticket":"1","tickets":["2"]}""", "not both", "refused the call")]
+    [InlineData("""{"ticket":"","tickets":["404"]}""", "no ticket number 404", "refused the call")]   // a blank 'ticket' is none
     [InlineData("""{"tickets":["1","2","3","4","5","6"]}""", "'tickets'", "refused the call")]
     [InlineData("""{"tickets":[]}""", "needs 'ticket'", "a required argument is missing")]
     [InlineData("""{"tickets":["66666666-6666-6666-6666-000000000077"]}""", "", "the Ticketing API found nothing there")]
@@ -136,6 +141,20 @@ public sealed class AgentOutputTests
         Assert.Contains(logged, Assert.Single(host.Log.Entries, e => e.Category == ExpectedToolErrors.LogCategory).Message, StringComparison.Ordinal);
     }
 
+    // The HTML of several long threads at once could take more memory than a small container has.
+    [Fact]
+    public async Task Html_is_for_one_ticket_at_a_time()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", $$"""{"tickets":["{{ToolHost.TicketId}}","{{ToolHost.JaneId}}"],"includeHtml":true}""");
+        (bool oneError, string one) = await host.CallAsync("get_ticket_brief", $$"""{"tickets":["{{ToolHost.TicketId}}"],"includeHtml":true}""");
+
+        Assert.True(error, text);
+        Assert.Contains("'includeHtml' is for one ticket at a time", text, StringComparison.Ordinal);
+        Assert.False(oneError, one);
+    }
+
     // Looking up a number can take many requests, so several numbers share what one may take.
     [Fact]
     public async Task Number_lookups_share_one_budget()
@@ -146,7 +165,74 @@ public sealed class AgentOutputTests
 
         Assert.True(error, text);
         Assert.Contains("before the lookups for this batch", text, StringComparison.Ordinal);
-        Assert.InRange(host.Requests.Count, 1, 4);
+        Assert.InRange(host.Requests.Count, 1, 6);
+    }
+
+    [Fact]
+    public async Task A_missing_number_does_not_use_up_the_lookups_of_the_others()
+    {
+        await using ToolHost host = await ToolHost.StartAsync(r => DeskOf(r, 5000, deleted: 1500));
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", """{"tickets":["1500","4000","20"],"activities":0}""");
+
+        Assert.False(error, text);
+        JsonElement result = JsonDocument.Parse(text).RootElement;
+        Assert.Equal([4000, 20], result.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("ticketNo").GetInt32()));
+        Assert.Contains("no ticket number 1500", Assert.Single(result.GetProperty("errors").EnumerateArray()).GetProperty("error").GetString(), StringComparison.Ordinal);
+    }
+
+    // A failed read of the settings isn't cached, so tickets read one by one would each repeat it.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task Settings_that_cannot_be_read_are_asked_for_once(int activities)
+    {
+        await using ToolHost host = await ToolHost.StartAsync(r =>
+            r.RequestUri!.AbsolutePath.EndsWith("/instance", StringComparison.Ordinal) ? FakeHttpHandler.Json(HttpStatusCode.Forbidden, "{}") : Desk(r));
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", $$"""{"tickets":["{{Id(1)}}","{{Id(2)}}","{{Id(3)}}"],"activities":{{activities}}}""");
+
+        Assert.False(error, text);
+        Assert.Equal(3, JsonDocument.Parse(text).RootElement.GetProperty("items").GetArrayLength());
+        Assert.Single(host.Requests, r => r.Path.EndsWith("/instance", StringComparison.Ordinal));
+    }
+
+    // Clients give up on a call after about 30 seconds, and would lose the tickets that were read with it.
+    [Theory]
+    [InlineData(12, 2)]
+    [InlineData(1, 5)]
+    public async Task A_slow_api_leaves_the_rest_for_another_call(int secondsEach, int expected)
+    {
+        var clock = new Clock();
+        var handler = new FakeHttpHandler();
+        for (int n = 1; n <= 5; n++)
+        {
+            handler.Enqueue(r =>
+            {
+                clock.Advance(TimeSpan.FromSeconds(secondsEach));
+                return ToolHost.Ok($$$"""{"item":{"id":"{{{Id(NumberIn(r))}}}","ticketNo":{{{NumberIn(r)}}}}}""");
+            });
+        }
+
+        (TicketingClient client, InstanceCache cache, var options) = NewToolsTests.Build(handler);
+        string text = await new LookupTools(client, cache, options, clock).GetTicketBrief(
+            tickets: [Id(1), Id(2), Id(3), Id(4), Id(5)], activities: 0, cancellationToken: TestContext.Current.CancellationToken);
+
+        JsonElement result = JsonDocument.Parse(text).RootElement;
+        Assert.Equal(expected, result.GetProperty("items").GetArrayLength());
+        Assert.Equal(5 - expected, result.TryGetProperty("notReached", out JsonElement rest) ? rest.GetArrayLength() : 0);
+        Assert.Equal(expected < 5, result.TryGetProperty("hint", out JsonElement hint) && hint.GetString()!.StartsWith("Time ran out", StringComparison.Ordinal));
+    }
+
+    private sealed class Clock : TimeProvider
+    {
+        private long _ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref _ticks);
+
+        public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
     }
 
     // ---- Results without what no tool takes -------------------------------------------------------------------------

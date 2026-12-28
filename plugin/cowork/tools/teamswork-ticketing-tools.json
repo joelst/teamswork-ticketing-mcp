@@ -373,7 +373,7 @@
             "default": false
           },
           "includeHtml": {
-            "description": "Also return description_HTML and comment_HTML.",
+            "description": "Also return description_HTML and comment_HTML (one ticket only).",
             "type": "boolean",
             "default": false
           },

@@ -70,13 +70,13 @@ internal static class WrongArguments
         }
 
         if (schema.TryGetProperty("required", out JsonElement required) &&
-            required.EnumerateArray().Select(r => r.GetString()!).FirstOrDefault(name => !value.TryGetProperty(name, out _)) is string missing)
+            required.EnumerateArray().Select(r => r.GetString()!).FirstOrDefault(name => !InputShapes.TryGetMember(value, name, out _)) is string missing)
         {
             return $"'{path}.{missing}' is missing.";
         }
 
         return value.EnumerateObject()
-            .Select(member => properties.TryGetProperty(member.Name, out JsonElement property) ? Mismatch(property, member.Value, $"{path}.{member.Name}") : null)
+            .Select(member => InputShapes.TryGetMember(properties, member.Name, out JsonElement property) ? Mismatch(property, member.Value, $"{path}.{member.Name}") : null)
             .FirstOrDefault(m => m is not null);
     }
 

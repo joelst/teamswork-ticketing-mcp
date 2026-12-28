@@ -417,6 +417,24 @@ internal static partial class TicketViews
             : $"The ticket the API returned doesn't show everything asked for: {string.Join("; ", differs)}. Check it with get_ticket_brief.");
     }
 
+    /// <summary>
+    /// The custom fields a write set, as the call named them, with the people put in each: part of a name is enough to find
+    /// someone, so who that was has to be seen. <paramref name="written"/> has the fields in the order they were given.
+    /// </summary>
+    public static List<string>? CustomFieldsSet(Dictionary<string, JsonElement>? given, JsonElement? written)
+    {
+        if (given is not { Count: > 0 } || written is not JsonElement values)
+        {
+            return null;
+        }
+
+        return given.Keys.Zip(values.EnumerateObject(), (name, field) => People(field.Value) is { Length: > 0 } people ? $"{name}: {people}" : name).ToList();
+
+        static string? People(JsonElement value) => value.ValueKind == JsonValueKind.Array && value.EnumerateArray().All(p => p.ValueKind == JsonValueKind.Object)
+            ? string.Join(", ", value.EnumerateArray().Select(p => Person(p.GetProperty("name").GetString(), p.GetProperty("email").GetString())))
+            : null;
+    }
+
     /// <summary>The acknowledgement every write returns: which ticket, what changed, and who it was recorded as.</summary>
     public static WriteAck Ack(Ticket? ticket, ActingUser actor, Dictionary<string, object?>? changed = null, string? activityId = null, string? warning = null) =>
         new(true, ticket?.TicketNo, ticket?.TicketNo is null ? ticket?.Id : null, NonNull(changed), activityId,

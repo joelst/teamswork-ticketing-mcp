@@ -231,6 +231,7 @@ public sealed class TicketTools
                 ["priority"] = TicketViews.Priority(created.Priority),
                 ["requestor"] = people.GetValueOrDefault("requestor"),
                 ["assignee"] = people.GetValueOrDefault("assignee"),
+                ["customFields"] = TicketViews.CustomFieldsSet(customFields, write.CustomFields),
             }, warning: notes.Length > 0 ? notes : null);
         });
     }
@@ -311,7 +312,7 @@ public sealed class TicketTools
             (Dictionary<string, object?> changed, string? differs) = TicketViews.Confirm(updated, write);
             changed["description"] = write.Description is not null || write.DescriptionHtml is not null ? "updated" : null;
             changed["tags"] = TicketViews.TagList(write.Tags);
-            changed["customFields"] = customFields is { Count: > 0 } ? customFields.Keys.ToList() : null;
+            changed["customFields"] = TicketViews.CustomFieldsSet(customFields, write.CustomFields);
             string? warning = string.Join(" ", new[] { tagWarning, differs }.OfType<string>());
             return TicketViews.Ack(updated, actor, changed, warning: warning.Length > 0 ? warning : null);
         });

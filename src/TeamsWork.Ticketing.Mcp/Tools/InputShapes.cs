@@ -41,6 +41,18 @@ internal static class InputShapes
         return true;
     }
 
+    /// <summary>A member of <paramref name="of"/> by name, whatever its case: that is how the members of an object argument are bound.</summary>
+    public static bool TryGetMember(JsonElement of, string name, out JsonElement value)
+    {
+        if (of.TryGetProperty(name, out value))
+        {
+            return true;
+        }
+
+        value = of.EnumerateObject().FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)).Value;
+        return value.ValueKind != JsonValueKind.Undefined;
+    }
+
     public static IMcpServerBuilder WithPlainInputs(this IMcpServerBuilder mcp) =>
         mcp.WithRequestFilters(filters => filters.AddListToolsFilter(next => async (request, cancellationToken) =>
         {

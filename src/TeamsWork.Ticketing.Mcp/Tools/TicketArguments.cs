@@ -73,7 +73,7 @@ internal static class TicketArguments
                 bool changed = false;
                 foreach (JsonProperty member in value.EnumerateObject())
                 {
-                    JsonElement? after = properties.TryGetProperty(member.Name, out JsonElement property) ? FromText(property, member.Value) : null;
+                    JsonElement? after = InputShapes.TryGetMember(properties, member.Name, out JsonElement property) ? FromText(property, member.Value) : null;
                     changed |= after is not null;
                     members[member.Name] = after ?? member.Value;
                 }

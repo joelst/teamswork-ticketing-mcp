@@ -14,7 +14,8 @@ namespace TeamsWork.Ticketing.Mcp.Tools;
 /// that do need someone to act. Here it is one line: a warning saying what failed when a request to the API did, or the
 /// caller's identity couldn't be used, and otherwise information that the call was refused. The message isn't logged
 /// above Debug, because it can repeat what the caller sent, names and addresses included. Any other exception is left to
-/// the SDK, which logs it as an error: one from an argument of the wrong type too, since nothing tells it from a fault.
+/// the SDK, which logs it as an error. One from an argument of the wrong type isn't left: <see cref="WrongArguments"/> makes
+/// it a refused call.
 /// </summary>
 internal static class ExpectedToolErrors
 {

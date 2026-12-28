@@ -56,15 +56,21 @@ public sealed class LookupTools
         [Description("Characters of text to keep in each activity and the description (defaults 400 and 1000; 20000 for the whole text, quoted email replies included).")] int? maxChars = null,
         [Description("Include private notes (default true).")] bool includePrivate = true,
         [Description("Include what automation rules did (default false).")] bool includeAutomation = false,
-        [Description("Also return description_HTML and comment_HTML.")] bool includeHtml = false,
+        [Description("Also return description_HTML and comment_HTML (one ticket only).")] bool includeHtml = false,
         [Description(DateFilterText.TimezoneOffset)] int? timezoneOffset = null,
         CancellationToken cancellationToken = default)
     {
         return ToolRunner.RunAsync(async () =>
         {
-            if (tickets is { Count: > 0 } && ticket is not null)
+            if (tickets is { Count: > 0 } && !string.IsNullOrWhiteSpace(ticket))
             {
                 throw new McpException("Pass 'ticket' or 'tickets', not both.");
+            }
+
+            // 'maxChars' doesn't cut the HTML, and that of several long threads can take more memory than a small container has.
+            if (includeHtml && tickets is { Count: > 1 })
+            {
+                throw new McpException("'includeHtml' is for one ticket at a time: pass that one as 'ticket', or leave it out.");
             }
 
             int shown = activities is null ? (tickets is { Count: > 1 } ? 3 : 5) : activities < 0 ? throw new McpException("'activities' must be 0 or more.") : Math.Min(activities.Value, 50);
@@ -104,8 +110,8 @@ public sealed class LookupTools
 
     /// <summary>
     /// Several tickets' briefs. One that can't be read is reported beside the others, so a mistyped number doesn't cost the
-    /// rest, and when the request quota runs out, the tickets not read yet are listed for another call. When none can be
-    /// read, the call fails like that of a single ticket. The number lookups share one budget, as a bulk preview's do.
+    /// rest, and when the request quota or the time a client gives a call runs out, the tickets not read yet are listed for
+    /// another call. When none can be read, the call fails like that of a single ticket.
     /// </summary>
     private async Task<JsonObject> BriefsAsync(IReadOnlyList<string> tickets, BriefReader reader, int? timezoneOffset, CancellationToken cancellationToken)
     {
@@ -113,13 +119,18 @@ public sealed class LookupTools
         List<string> given = tickets.Select(t => ToolValidation.RequireText(t, "tickets", 64)).ToList();
         var read = new Brief?[given.Count];
         var failed = new Exception?[given.Count];
-        var refs = new TicketRefs(_client, _cache, _options, new TicketRefs.LookupBudget(_options.MaxScanTickets));
+        long started = _time.GetTimestamp();
 
-        // Numbers one after another, as they share the budget.
+        // Numbers one after another. Together they may read what one lookup may, and each gets an even part of what is left:
+        // one that isn't there can take all it is given.
         var ids = new Guid?[given.Count];
-        for (int i = 0; i < given.Count && !failed.Any(IsQuota); i++)
+        int rows = _options.MaxScanTickets;
+        for (int i = 0; i < given.Count && !Stop(); i++)
         {
-            await TryAsync(i, async () => ids[i] = await refs.ResolveAsync(given[i], timezoneOffset, cancellationToken, "tickets"));
+            int part = rows / (given.Count - i);
+            var budget = new TicketRefs.LookupBudget(part);
+            await TryAsync(i, async () => ids[i] = await new TicketRefs(_client, _cache, _options, budget).ResolveAsync(given[i], timezoneOffset, cancellationToken, "tickets"));
+            rows -= part - budget.Left;
         }
 
         using var gate = new SemaphoreSlim(BriefConcurrency);
@@ -128,7 +139,7 @@ public sealed class LookupTools
             await gate.WaitAsync(cancellationToken);
             try
             {
-                if (!failed.Any(IsQuota))
+                if (!Stop())
                 {
                     await TryAsync(i, async () => read[i] = await reader.ReadAsync(ids[i]!.Value));
                 }
@@ -143,6 +154,11 @@ public sealed class LookupTools
         {
             // The API's failure, if there was one, is what the log should say.
             List<Exception> errors = failed.OfType<Exception>().ToList();
+            if (errors.Count == 0)
+            {
+                throw new McpException("The Ticketing API is answering too slowly to read these tickets together. Read them one at a time, or try again in a minute.");
+            }
+
             throw new McpException(
                 string.Join(" ", errors.Select(e => e.Message).Distinct(StringComparer.Ordinal)),
                 errors.Select(e => e as TicketingApiException ?? e.InnerException as TicketingApiException).FirstOrDefault(e => e is not null));
@@ -186,7 +202,9 @@ public sealed class LookupTools
 
         string hint = string.Join(" ", new[]
         {
-            notReached.Count > 0 ? "The request quota ran out before the tickets in notReached: pass those again after a minute." : null,
+            notReached.Count == 0 ? null
+                : failed.Any(IsQuota) ? "The request quota ran out before the tickets in notReached: pass those again after a minute."
+                : "Time ran out before the tickets in notReached: pass those in another call.",
             read.Any(b => b?.Older == true) ? OlderHint : null,
             read.Select(b => b?.QuoteHint).FirstOrDefault(h => h is not null),
         }.OfType<string>());
@@ -198,6 +216,8 @@ public sealed class LookupTools
         return result;
 
         static bool IsQuota(Exception? ex) => ex is TicketingApiException { IsRateLimited: true };
+
+        bool Stop() => failed.Any(IsQuota) || _time.GetElapsedTime(started) >= BulkTools.TimeBudget;
 
         async Task TryAsync(int i, Func<Task> action)
         {
@@ -256,10 +276,11 @@ public sealed class LookupTools
             {
                 Ticket alone = await client.GetTicketAsync(id, IncludeHtml, _timezoneOffset, _cancellationToken);
                 cache.Seen(alone);
-                System.Text.Json.JsonElement? states = await WorkflowStatus.WorkflowsForAsync(alone, cache, client, _timezoneOffset, _cancellationToken);
 
-                // One request was promised, so custom fields are named only from settings already at hand.
-                return new Brief(TicketViews.Detail(alone, IncludeHtml, states, DetailChars, cache.CachedInstance(_timezoneOffset)));
+                // One request was promised, so the settings are read only when the ticket's next steps need them, and custom
+                // fields are otherwise named from settings already at hand.
+                Instance? settings = WorkflowStatus.NeedsWorkflows(alone) ? await _instance.Value : null;
+                return new Brief(TicketViews.Detail(alone, IncludeHtml, settings?.Workflows, DetailChars, settings ?? cache.CachedInstance(_timezoneOffset)));
             }
 
             // The three reads run together; the first to fail cancels the others (no point spending quota on the history of a

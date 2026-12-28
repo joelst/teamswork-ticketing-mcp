@@ -85,8 +85,10 @@ internal static class TagEdits
     {
         var removals = remove.Select((given, i) =>
         {
-            // "Category: Tag" names both, unless the ticket has a tag with that very text.
-            TagRef r = string.IsNullOrWhiteSpace(given.TagCategoryId) && given.Text is string whole && !current.Any(t => Same(t.Text, whole))
+            // "Category: Tag" names both, unless that very text is a tag. The help desk's tags say so, not only the ticket's:
+            // read by the ticket alone, one bulk change could take different tags off different tickets.
+            TagRef r = string.IsNullOrWhiteSpace(given.TagCategoryId) && given.Text is string whole &&
+                       !IsListed(whole, categories) && !current.Any(t => Same(t.Text, whole))
                 ? InstanceLookup.Qualified(whole.Trim(), categories) ?? given
                 : given;
             string text = ToolValidation.RequireText(r.Text, $"removeTags[{i}].text", 256);
@@ -138,6 +140,10 @@ internal static class TagEdits
     internal static TagCategory? FindCategory(string given, IReadOnlyList<TagCategory> categories) =>
         categories.FirstOrDefault(c => string.Equals(c.Id, given, StringComparison.Ordinal))
         ?? categories.FirstOrDefault(c => Same(c.Text, given));
+
+    /// <summary>Whether a category has a tag with this very text, a deleted one included: a ticket can still have it.</summary>
+    internal static bool IsListed(string text, IReadOnlyList<TagCategory> categories) =>
+        categories.Any(c => (c.Tags ?? []).Any(t => Same(t.Text, text)));
 
     private static string CategoryId(string given, string paramName, IReadOnlyList<TagCategory> categories) =>
         FindCategory(given, categories)?.Id

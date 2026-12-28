@@ -466,8 +466,10 @@ public sealed class UsabilityTests
         Assert.Equal("""[{"text":"Shared","tagCategoryId":"cat2"},{"text":"shared","tagCategoryId":"cat3"},"Network"]""", shown.ToJsonString());
     }
 
-    [Fact]
-    public async Task A_removal_naming_a_category_renamed_since_the_cache_was_filled_reads_the_categories_again()
+    [Theory]
+    [InlineData("Network", "Location")]
+    [InlineData("Location: Network", null)]
+    public async Task A_removal_naming_a_category_renamed_since_the_cache_was_filled_reads_the_categories_again(string text, string? category)
     {
         var handler = new FakeHttpHandler()
             .Enqueue(HttpStatusCode.OK, Categories)                                    // cached while "Area"
@@ -480,7 +482,7 @@ public sealed class UsabilityTests
         time.Advance(InstanceCache.MinRefreshInterval + TimeSpan.FromSeconds(1));
 
         await new TicketTools(client, new FixedActor(Jane), cache, options)
-            .UpdateTicket(TicketA, removeTags: [new TagRef { Text = "Network", TagCategoryId = "Location" }], cancellationToken: Ct);
+            .UpdateTicket(TicketA, removeTags: [new TagRef { Text = text, TagCategoryId = category }], cancellationToken: Ct);
 
         Assert.Equal([("cat2", "Hardware")], SentTags(handler.Requests[3]));
     }

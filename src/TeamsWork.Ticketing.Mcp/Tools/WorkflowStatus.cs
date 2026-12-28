@@ -247,9 +247,10 @@ internal static class WorkflowStatus
     /// workflow of its own, as the live API returns tickets); null otherwise, without a read.
     /// </summary>
     public static Task<JsonElement?> WorkflowsForAsync(Ticket ticket, InstanceCache cache, TicketingClient client, int? timezoneOffset, CancellationToken cancellationToken) =>
-        ticket.Workflow is { Count: > 0 } || string.IsNullOrWhiteSpace(ticket.Status)
-            ? Task.FromResult<JsonElement?>(null)
-            : InstanceWorkflowsAsync(cache, client, timezoneOffset, cancellationToken);
+        NeedsWorkflows(ticket) ? InstanceWorkflowsAsync(cache, client, timezoneOffset, cancellationToken) : Task.FromResult<JsonElement?>(null);
+
+    /// <summary>Whether finding this ticket's steps takes the instance's workflows (see <see cref="WorkflowsForAsync"/>).</summary>
+    public static bool NeedsWorkflows(Ticket ticket) => ticket.Workflow is not { Count: > 0 } && !string.IsNullOrWhiteSpace(ticket.Status);
 
     /// <summary>
     /// The instance's workflows (cached) when any of these tickets needs them to show its state's label: a custom

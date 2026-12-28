@@ -171,7 +171,7 @@ public sealed class AgentInputTests
     [Theory]
     [InlineData("requestor", "\"pat@outside.test\"", "doesn't match anyone")]
     [InlineData("requestor", "\"Pat Outside <pat@outside.test>\"", "doesn't match anyone")]
-    [InlineData("requestor", "\"Jane Doe <pat@outside.test>\"", "doesn't match anyone")]
+    [InlineData("requestor", "\"Jane Doe <pat@outside.test>\"", "Jane Doe is jane@example.test in the assignee list, not 'pat@outside.test'")]
     [InlineData("assignee", "\"Pat Outside <pat@outside.test>\"", "doesn't match anyone")]
     [InlineData("assignee", "\"Sam Example <jane@example.test>\"", "jane@example.test is Jane Doe in the assignee list, not 'Sam Example'")]
     [InlineData("assignee", "\"\"", "needs an email, a name")]
@@ -186,6 +186,72 @@ public sealed class AgentInputTests
         Assert.Contains(expected, text, StringComparison.Ordinal);
         Assert.Contains($"'{field}'", text, StringComparison.Ordinal);
         Assert.DoesNotContain(host.Requests, r => r.Method != HttpMethod.Get);
+    }
+
+    // A bulk filter picks the tickets a change is made to, so a name and an address of two people must not pick either's.
+    [Theory]
+    [InlineData("Jane Doe <sam@example.test>", "sam@example.test is Sam Example in the assignee list, not 'Jane Doe'")]
+    [InlineData("Jane Doe <jane@example.test>, Sam Example <sam@example.test>", "sam@example.test is Sam Example in the assignee list")]
+    [InlineData("Jane Doe <pat@outside.test>", "Jane Doe is jane@example.test in the assignee list, not 'pat@outside.test'")]
+    [InlineData("Jane Doe <jane@example.test>, Pat <pat@outside.test>", "must be one plain email address")]
+    public async Task Tickets_are_not_picked_by_a_name_and_address_of_two_people(string who, string expected)
+    {
+        await using ToolHost host = await ToolHost.StartAsync(SamsTicket);
+
+        (bool queueError, string queue) = await host.CallAsync("get_queue", $$"""{"who":"{{who}}"}""");
+        (bool bulkError, string bulk) = await host.CallAsync("preview_bulk_update", $$$"""{"filter":{"assignee":"{{{who}}}"},"set":{"priority":"Urgent"}}""");
+
+        Assert.True(queueError, queue);
+        Assert.Contains(expected, queue, StringComparison.Ordinal);
+        Assert.True(bulkError, bulk);
+        Assert.Contains(expected, bulk, StringComparison.Ordinal);
+        Assert.Contains("'filter.assignee'", bulk, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("sam", "Sam Example <sam@example.test>", 1)]
+    [InlineData("Sam Example <sam@example.test>", "Sam Example <sam@example.test>", 1)]
+    [InlineData("Pat Outside <pat@outside.test>", "pat@outside.test", 0)]
+    [InlineData("pat@outside.test <pat@outside.test>", "pat@outside.test", 0)]
+    public async Task A_preview_says_whose_tickets_the_filter_picked(string who, string expected, int count)
+    {
+        await using ToolHost host = await ToolHost.StartAsync(SamsTicket);
+
+        (bool error, string text) = await host.CallAsync("preview_bulk_update", $$$"""{"filter":{"assignee":"{{{who}}}"},"set":{"priority":"Urgent"}}""");
+
+        Assert.False(error, text);
+        JsonElement preview = JsonDocument.Parse(text).RootElement;
+        Assert.Equal((expected, count), (preview.GetProperty("filterAssignee").GetString(), preview.GetProperty("count").GetInt32()));
+    }
+
+    private static HttpResponseMessage? SamsTicket(HttpRequestMessage request) =>
+        request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal)
+            ? ToolHost.Ok($$$"""{"items":[{"id":"{{{ToolHost.TicketId}}}","ticketNo":2213,"title":"Printer","status":"Open","priority":"Low","_ts":1700000000,"assignee":{"id":"{{{ToolHost.SamId}}}","name":"Sam Example","email":"sam@example.test"}}],"itemCount":1}""")
+            : null;
+
+    // Part of a name is enough to find someone, so the answer has to say who was written.
+    [Theory]
+    [InlineData("update_ticket", "\"ticket\":\"66666666-6666-6666-6666-666666666666\"")]
+    [InlineData("create_ticket", "\"title\":\"x\"")]
+    public async Task A_people_field_is_acknowledged_with_who_was_put_in_it(string tool, string first)
+    {
+        await using ToolHost host = await ToolHost.StartAsync(r => r.RequestUri!.AbsolutePath.EndsWith("/instance", StringComparison.Ordinal)
+            ? ToolHost.Ok(ToolHost.Instance.Replace(
+                "\"id\":\"i\",",
+                """
+                "id":"i","customFields":[
+                  {"id":"22222222-2222-2222-2222-222222222222","title":"Approver","type":{"key":"6_peoplepicker"},"isMultiple":true},
+                  {"id":"33333333-3333-3333-3333-333333333333","title":"Room","type":{"key":"1_text"}}],
+                """,
+                StringComparison.Ordinal))
+            : null);
+
+        (bool error, string text) = await host.CallAsync(tool, $$$"""{{{{first}}},"customFields":{"Room":"12","Approver":["Sam","jane@example.test"]}}""");
+
+        Assert.False(error, text);
+        Assert.Equal(
+            ["Room", "Approver: Sam Example <sam@example.test>, Jane Doe <jane@example.test>"],
+            JsonDocument.Parse(text).RootElement.GetProperty("changed").GetProperty("customFields").EnumerateArray().Select(f => f.GetString()!));
     }
 
     [Fact]
@@ -247,6 +313,18 @@ public sealed class AgentInputTests
         Assert.DoesNotContain("didn't have", text, StringComparison.Ordinal);
     }
 
+    // The binding matches the members of an object whatever their case, so text in them is taken the same way.
+    [Fact]
+    public async Task Members_are_matched_whatever_their_case()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync("preview_bulk_update", $$$"""{"tickets":["{{{ToolHost.TicketId}}}"],"set":{"AddTags":["Badge"]}}""");
+
+        Assert.False(error, text);
+        Assert.Equal("acc", JsonDocument.Parse(text).RootElement.GetProperty("to").GetProperty("addTags")[0].GetProperty("tagCategoryId").GetString());
+    }
+
     [Fact]
     public async Task A_bulk_change_takes_people_and_tags_as_text()
     {
@@ -263,7 +341,37 @@ public sealed class AgentInputTests
         Assert.Contains("Wifi", to.GetProperty("removeTags").GetRawText(), StringComparison.Ordinal);
     }
 
-    // A tag the ticket has under that very text comes first, so a tag with a colon isn't read as a category and a tag.
+    // A tag with a colon of its own can read like a category and a tag. Which it is comes from the help desk's tags, not the
+    // ticket's, or one bulk change would take different tags off different tickets.
+    [Fact]
+    public async Task A_removal_means_the_same_tag_on_every_ticket()
+    {
+        const string Old = "66666666-6666-6666-6666-000000000001";
+        const string Moved = "66666666-6666-6666-6666-000000000002";
+        static string Ticket(string id, int number, string tag) =>
+            $$$"""{"item":{"id":"{{{id}}}","ticketNo":{{{number}}},"title":"T","status":"Open","_ts":1700000000,"tags":["{{{tag}}}","Desk"]}}""";
+        await using ToolHost host = await ToolHost.StartAsync(r => r.RequestUri!.AbsolutePath switch
+        {
+            string p when p.EndsWith("/tags", StringComparison.Ordinal) => ToolHost.Ok(
+                """{"items":[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"as","text":"Assets","tags":[{"text":"Hardware: Laptop"},{"text":"Desk"}]}]}"""),
+            string p when p.EndsWith(Old, StringComparison.Ordinal) => ToolHost.Ok(Ticket(Old, 1, "Hardware: Laptop")),
+            string p when p.EndsWith(Moved, StringComparison.Ordinal) => ToolHost.Ok(Ticket(Moved, 2, "Laptop")),
+            _ => null,
+        });
+
+        (bool bulkError, string bulk) = await host.CallAsync(
+            "preview_bulk_update", $$$"""{"tickets":["{{{Old}}}","{{{Moved}}}"],"set":{"addTags":["Laptop"],"removeTags":["Hardware: Laptop"]}}""");
+        (bool error, string text) = await host.CallAsync("update_ticket", $$"""{"ticket":"{{Moved}}","removeTags":["Hardware: Laptop"]}""");
+
+        Assert.False(bulkError, bulk);
+        JsonElement preview = JsonDocument.Parse(bulk).RootElement;
+        Assert.Equal(1, Assert.Single(preview.GetProperty("items").EnumerateArray()).GetProperty("ticketNo").GetInt32());
+        Assert.Equal(2, Assert.Single(preview.GetProperty("unchanged").EnumerateArray()).GetInt32());
+        Assert.False(error, text);
+        Assert.Equal("hw/Laptop as/Desk", Tags(host.Written()));
+        Assert.Contains("didn't have 'Hardware: Laptop'", JsonDocument.Parse(text).RootElement.GetProperty("warning").GetString(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Removing_a_tag_reads_its_text_as_written_first()
     {
@@ -272,11 +380,13 @@ public sealed class AgentInputTests
         List<TicketTag> both = [new("a", "North"), new("b", "Site: North")];
 
         (List<TicketTag> kept, string? warning) = TagEdits.Apply(both, [], [new TagRef { Text = "Site: North" }], categories);
-        (List<TicketTag> other, _) = TagEdits.Apply([new("a", "North")], [], [new TagRef { Text = "Site: North" }], categories);
+        (List<TicketTag> unlisted, _) = TagEdits.Apply(both, [], [new TagRef { Text = "Site: North" }], [categories[0]]);
+        (List<TicketTag> other, _) = TagEdits.Apply([new("a", "North")], [], [new TagRef { Text = "Site: North" }], [categories[0]]);
 
         Assert.Equal("North", Assert.Single(kept).Text);
         Assert.Null(warning);
-        Assert.Empty(other);
+        Assert.Equal("North", Assert.Single(unlisted).Text);   // the ticket still has it, though no category lists it now
+        Assert.Empty(other);                                   // no tag has that text, so it is a category and a tag
     }
 
     private static string Tags(JsonElement ticket) =>
@@ -364,6 +474,7 @@ public sealed class AgentInputTests
 
     [Theory]
     [InlineData("list_tickets", """{"limit":"many"}""", "'limit' takes a whole number, not text")]
+    [InlineData("list_tickets", """{"timezoneOffset":"-6","limit":"many"}""", "'limit' takes a whole number, not text")]   // digits in text do bind
     [InlineData("list_tickets", """{"limit":2.5}""", "'limit' takes a whole number, not a number with decimals or out of range")]
     [InlineData("list_tickets", """{"isResolved":"no"}""", "'isResolved' takes true or false, not text")]
     [InlineData("list_tickets", """{"search":["a","b"]}""", "'search' takes text, not a list")]
@@ -371,6 +482,10 @@ public sealed class AgentInputTests
     [InlineData("create_ticket", """{"title":"x","tags":[7]}""", "'tags[0]' takes a tag's text, not a number")]
     [InlineData("create_ticket", """{"title":"x","assignee":["jane@example.test"]}""", "'assignee' takes an email or name, not a list")]
     [InlineData("create_ticket", """{"title":"x","requestor":{"email":5}}""", "'requestor.email' takes text, not a number")]
+    [InlineData("create_ticket", """{"title":"x","tags":[{"Text":"Wifi"}],"timezoneOffset":"abc"}""", "'timezoneOffset' takes a whole number, not text")]
+    [InlineData("create_ticket", """{"title":"x","requestor":{"Email":5}}""", "'requestor.Email' takes text, not a number")]
+    [InlineData("preview_bulk_update", """{"tickets":["1"],"set":{"Priority":5}}""", "'set.Priority' takes text, not a number")]
+    [InlineData("preview_bulk_update", """{"tickets":["1"],"comment":{"Text":"Done","isPrivate":"no"}}""", "'comment.isPrivate' takes true or false, not text")]
     [InlineData("preview_bulk_update", """{"tickets":["1"],"set":{"addTags":["Badge",true]}}""", "'set.addTags[1]' takes a tag's text, not true or false")]
     [InlineData("preview_bulk_update", """{"tickets":["1"],"comment":{"isPrivate":true}}""", "'comment.text' is missing")]
     public async Task An_argument_of_the_wrong_type_is_named_with_what_it_takes(string tool, string arguments, string expected)

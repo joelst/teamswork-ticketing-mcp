@@ -496,7 +496,8 @@ public sealed class QueueTools
     /// <summary>
     /// The person a 'who' names, by the rules every person argument follows: an email or name is looked up in the
     /// assignee list, where a name must match one person. An email that isn't in the list is matched as it is, so a
-    /// requestor from outside, or someone since taken off the list, can still be found.
+    /// requestor from outside, or someone since taken off the list, can still be found. A name given with it must not be
+    /// someone else's, as the tickets found may be the ones a bulk change is made to.
     /// </summary>
     private Task<TicketUser> PersonAsync(string who, int? timezoneOffset, CancellationToken cancellationToken) =>
         FindPersonAsync(_client, _cache, who, "who", timezoneOffset, cancellationToken);
@@ -509,9 +510,11 @@ public sealed class QueueTools
         {
             return (await lookup.PersonAsync(person, paramName, assigneeOnly: true))!;
         }
-        catch (McpException) when (person.Email is not null)
+        catch (McpException ex) when (person.Email is not null && !InstanceLookup.IsMismatch(ex))
         {
-            string address = ToolValidation.RequireEmail(person.Email, paramName);
+            // Another address before it makes it two people, so the text is refused whole, as no one's address.
+            bool two = person.Name is string name && name.AsSpan().ContainsAny('@', '<') && !string.Equals(name, person.Email, StringComparison.OrdinalIgnoreCase);
+            string address = ToolValidation.RequireEmail(two ? who : person.Email, paramName);
             return new TicketUser(address, address, address);
         }
     }

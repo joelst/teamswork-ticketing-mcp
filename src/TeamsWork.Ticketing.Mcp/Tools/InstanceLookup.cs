@@ -95,14 +95,16 @@ internal sealed partial class InstanceLookup
     }
 
     /// <summary>
-    /// The instance's tag categories (cached), for resolving the categories <paramref name="remove"/> names. Read once more
+    /// The instance's tag categories (cached), for resolving the tags and categories <paramref name="remove"/> names. Read once more
     /// if one of them isn't found, in case it was added or renamed since the cache was filled, as with added tags. Deleted
     /// categories are included, after the active ones, since a ticket can still have a tag from one.
     /// </summary>
     public async Task<IReadOnlyList<TagCategory>> TagCategoriesAsync(IReadOnlyList<TagRef> remove)
     {
         IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken, includeDeleted: true);
-        bool missing = remove.Any(r => !string.IsNullOrWhiteSpace(r.TagCategoryId) && TagEdits.FindCategory(r.TagCategoryId.Trim(), categories) is null);
+        bool missing = remove.Any(r => string.IsNullOrWhiteSpace(r.TagCategoryId)
+            ? r.Text is string text && !TagEdits.IsListed(text, categories) && Qualified(text.Trim(), categories) is null
+            : TagEdits.FindCategory(r.TagCategoryId.Trim(), categories) is null);
         if (missing)
         {
             categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken, includeDeleted: true);
@@ -276,10 +278,18 @@ internal sealed partial class InstanceLookup
             found = people.Where(p => Matches(p, partialName: true)).ToList();
         }
 
-        if (found.Count == 0 && email is not null && name is not null && people.Find(p => Same(p.Email, email)) is { } listed)
+        // A name and an address of different people: one of the two is wrong, and which isn't guessed.
+        if (found.Count == 0 && email is not null && name is not null)
         {
-            // Not whose name goes with the address: one of the two is wrong, and which isn't guessed.
-            throw Miss($"'{paramName}': {email} is {listed.Name} in the assignee list, not '{name}'. Give the email alone if that is who you mean.");
+            if (people.Find(p => Same(p.Email, email)) is { } listed)
+            {
+                throw Mismatch($"'{paramName}': {email} is {listed.Name} in the assignee list, not '{name}'. Give the email alone if that is who you mean.");
+            }
+
+            if (people.Find(p => Same(p.Name, name)) is { } namesake)
+            {
+                throw Mismatch($"'{paramName}': {namesake.Name} is {namesake.Email} in the assignee list, not '{email}'. Give just the name, or just the email, of who you mean.");
+            }
         }
 
         string wanted = email ?? name ?? id!;
@@ -654,8 +664,8 @@ internal sealed partial class InstanceLookup
     /// <summary>
     /// A ticket's custom field values as the tools take them, for showing: each field by its title, and a list's options
     /// by their texts, where the API gives IDs and keys that mean nothing to an agent. An ID or key stays where the title
-    /// or text wouldn't lead back to it (two fields share the title, or it isn't in the settings), so what is shown can
-    /// always be passed to a tool as it is.
+    /// or text wouldn't lead back to it (two fields share the title, or it isn't in the settings), so what is
+    /// shown whole can be passed to a tool as it is.
     /// </summary>
     internal static JsonNode? NamedCustomFields(JsonElement values, Instance? instance)
     {
@@ -794,6 +804,18 @@ internal sealed partial class InstanceLookup
     }
 
     private static bool IsMiss(McpException ex) => ex.Data.Contains(MissKey);
+
+    private const string MismatchKey = "TeamsWork.InstanceLookup.Mismatch";
+
+    /// <summary>A miss because the name and the address given belong to different people, which no other way of matching may get around.</summary>
+    private static McpException Mismatch(string message)
+    {
+        McpException ex = Miss(message);
+        ex.Data[MismatchKey] = true;
+        return ex;
+    }
+
+    internal static bool IsMismatch(McpException ex) => ex.Data.Contains(MismatchKey);
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
