@@ -52,7 +52,7 @@ param(
     # Required, from here or the settings file.
     [string] $Location,
     [string] $ResourceGroup = 'rg-taasmcp-test',
-    [ValidatePattern('^[a-z0-9]{3,12}$')] [string] $NamePrefix = 'taasmcp',
+    [ValidatePattern('^[a-z][a-z0-9]{2,11}$')] [string] $NamePrefix = 'taasmcp',
     [ValidatePattern('^[a-z0-9]{2,8}$')] [string] $EnvironmentName = 'test',
     [string] $ServerAppName = 'taas-mcp-server',
     [string] $EntraClientId,

@@ -1,0 +1,420 @@
+# Deploys the server to Azure Container Apps from GitHub Actions, with the steps of pipelines/azure-pipelines.yml: build
+# and test, core.bicep, the image, app.bicep, and a smoke test. docs/deploy-github.md has the setup and every setting.
+#
+# It is a template: it holds no organization's values, and does nothing until the repository variable TAAS_DEPLOY_ENABLED
+# is 'true'. Everything that differs between deployments is a variable, so a private repository can use this file as it
+# is. It refuses to run in a public one, whose logs anyone can read.
+#
+# Who may deploy, and what: anyone with write access to the repository can start a run, and the environment taas-mcp can ask
+# for an approval. The environment must allow only the main branch, and main must be protected, because an edited copy of
+# this file could do anything with the Azure sign-in. For the same reason the code's repository is written below rather than
+# read from a variable, and only versions on its main branch are deployed.
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag or commit to deploy, or main. Empty deploys the newest release, pre-releases included.
+        type: string
+        default: ""
+
+permissions: {}
+
+# One deployment at a time. A second one waits: stopping one halfway would leave Azure still working on it.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  # Where the server's code comes from. Change it only if you keep your own copy of the code.
+  SOURCE_REPOSITORY: joelst/teamswork-ticketing-mcp
+
+jobs:
+  # Can't sign in to Azure: the tests and the packages they pull in run here, before anything is deployed.
+  check:
+    name: Build and test
+    # A repository variable: an environment's own variables aren't there yet when this is decided.
+    if: vars.TAAS_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      # The deploy job builds this commit, so a tag or branch that moves meanwhile changes nothing.
+      commit: ${{ steps.version.outputs.commit }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - name: Refuse a public repository
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$PRIVATE" != true ]; then
+            echo "::error::Run this from a private repository: a public one's logs show the endpoint and every setting."
+            exit 1
+          fi
+
+      # The deploy job would take a setting that the environment lacks from the repository or the organization, where more
+      # people can change it. This job has no environment, so those are the only ones it sees. Names only, no values.
+      - name: Refuse settings outside the environment
+        env:
+          SHARED: >-
+            ${{ vars.AZURE_CLIENT_ID && 'AZURE_CLIENT_ID' }}
+            ${{ vars.AZURE_TENANT_ID && 'AZURE_TENANT_ID' }}
+            ${{ vars.AZURE_SUBSCRIPTION_ID && 'AZURE_SUBSCRIPTION_ID' }}
+            ${{ vars.AZURE_RESOURCE_GROUP && 'AZURE_RESOURCE_GROUP' }}
+            ${{ vars.TAAS_NAME_PREFIX && 'TAAS_NAME_PREFIX' }}
+            ${{ vars.TAAS_ENVIRONMENT && 'TAAS_ENVIRONMENT' }}
+            ${{ vars.TAAS_ENTRA_CLIENT_ID && 'TAAS_ENTRA_CLIENT_ID' }}
+            ${{ vars.TAAS_EXTERNAL_EMAIL_DOMAINS && 'TAAS_EXTERNAL_EMAIL_DOMAINS' }}
+            ${{ vars.TAAS_TICKETING_REGION && 'TAAS_TICKETING_REGION' }}
+            ${{ vars.TAAS_DEFAULT_TIME_ZONE_ID && 'TAAS_DEFAULT_TIME_ZONE_ID' }}
+            ${{ vars.TAAS_MIN_REPLICAS && 'TAAS_MIN_REPLICAS' }}
+            ${{ vars.TAAS_PUBLIC_BASE_URL && 'TAAS_PUBLIC_BASE_URL' }}
+            ${{ vars.TAAS_SERVICE_ACCOUNT_ID && 'TAAS_SERVICE_ACCOUNT_ID' }}
+            ${{ vars.TAAS_SERVICE_ACCOUNT_NAME && 'TAAS_SERVICE_ACCOUNT_NAME' }}
+            ${{ vars.TAAS_SERVICE_ACCOUNT_EMAIL && 'TAAS_SERVICE_ACCOUNT_EMAIL' }}
+            ${{ vars.TAAS_ACCEPTED_CLIENT_APPLICATION_IDS && 'TAAS_ACCEPTED_CLIENT_APPLICATION_IDS' }}
+            ${{ vars.TAAS_BLOCKED_CLIENT_APPLICATION_IDS && 'TAAS_BLOCKED_CLIENT_APPLICATION_IDS' }}
+            ${{ secrets.TICKETING_API_KEY && 'TICKETING_API_KEY' }}
+        run: |
+          set -euo pipefail
+          read -ra shared <<< "$SHARED"
+          if [ "${#shared[@]}" -gt 0 ]; then
+            echo "::error::Set on the repository or the organization: ${shared[*]}. Move them to the environment taas-mcp, where fewer people can change them."
+            exit 1
+          fi
+
+      # On main, so that nobody can deploy the commits of an unmerged pull request, which this repository's API also finds.
+      - name: Choose the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VERSION" ]; then
+            # Newest first. releases/latest would skip pre-releases, and 0.x versions are published as pre-releases.
+            VERSION=$(gh api "repos/$SOURCE_REPOSITORY/releases" --jq 'map(select(.draft | not)) | .[0].tag_name // empty') || VERSION=
+            if [ -z "$VERSION" ]; then
+              echo "::error::Couldn't find a published release in $SOURCE_REPOSITORY. Run this again and give a version."
+              exit 1
+            fi
+          fi
+          if ! [[ "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]] ||
+             ! commit=$(gh api "repos/$SOURCE_REPOSITORY/commits/$VERSION" --jq .sha); then
+            echo "::error::$SOURCE_REPOSITORY has no such version. Give a release tag, a commit, or main."
+            exit 1
+          fi
+          place=$(gh api "repos/$SOURCE_REPOSITORY/compare/main...$commit" --jq .status)
+          if [ "$place" != behind ] && [ "$place" != identical ]; then
+            echo "::error::$VERSION isn't on the main branch of $SOURCE_REPOSITORY, so it can't be deployed."
+            exit 1
+          fi
+          echo "Version $VERSION, commit $commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ steps.version.outputs.commit }}
+          persist-credentials: false
+
+      # A version from before these settings existed would stop halfway, after the core resources had been updated.
+      - name: Check that this version can be deployed from here
+        run: |
+          set -euo pipefail
+          if [ ! -f infra/scripts/Test-ExternalEmailDomains.ps1 ] ||
+             ! grep -q '^param applicationInsightsConnectionString ' infra/app.bicep; then
+            echo "::error::This version is older than the deploy workflow. Give a release after v0.2.0, or main, as the version."
+            exit 1
+          fi
+
+      # The code is fetched for each run, but this file is the caller's own copy, and a setting added since is missing in it.
+      - name: Compare this workflow with the version's own
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/deploy.yml?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/deploy.yml"
+          if ! diff -q --strip-trailing-cr "$RUNNER_TEMP/deploy.yml" .github/workflows/deploy.yml > /dev/null; then
+            echo "::warning::This repository's deploy.yml isn't the one of the version being deployed. If that one is newer, copy it here: a setting it added is left at its default."
+          fi
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      # Restore fails on a package with a known vulnerability (NuGetAudit), so an old version may need a newer one instead.
+      - run: dotnet restore --locked-mode
+      - run: dotnet build -c Release --no-restore -p:ContinuousIntegrationBuild=true
+      - run: dotnet test -c Release --no-build
+
+      - name: Compile Bicep
+        run: |
+          set -euo pipefail
+          az bicep install
+          az bicep build --file infra/core.bicep --stdout > /dev/null
+          az bicep build --file infra/app.bicep --stdout > /dev/null
+
+  # One job rather than the pipeline's three stages: each job that signs in needs the environment, and with an approval
+  # rule each would ask for its own.
+  deploy:
+    name: Deploy
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: taas-mcp
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      TAAS_NAME_PREFIX: ${{ vars.TAAS_NAME_PREFIX }}
+      TAAS_ENVIRONMENT: ${{ vars.TAAS_ENVIRONMENT }}
+      TAAS_ENTRA_CLIENT_ID: ${{ vars.TAAS_ENTRA_CLIENT_ID }}
+      TAAS_EXTERNAL_EMAIL_DOMAINS: ${{ vars.TAAS_EXTERNAL_EMAIL_DOMAINS }}
+      TAAS_TICKETING_REGION: ${{ vars.TAAS_TICKETING_REGION || 'US' }}
+      TAAS_DEFAULT_TIME_ZONE_ID: ${{ vars.TAAS_DEFAULT_TIME_ZONE_ID }}
+      TAAS_MIN_REPLICAS: ${{ vars.TAAS_MIN_REPLICAS }}
+      TAAS_PUBLIC_BASE_URL: ${{ vars.TAAS_PUBLIC_BASE_URL }}
+      TAAS_SERVICE_ACCOUNT_ID: ${{ vars.TAAS_SERVICE_ACCOUNT_ID }}
+      TAAS_SERVICE_ACCOUNT_NAME: ${{ vars.TAAS_SERVICE_ACCOUNT_NAME }}
+      TAAS_SERVICE_ACCOUNT_EMAIL: ${{ vars.TAAS_SERVICE_ACCOUNT_EMAIL }}
+      TAAS_ACCEPTED_CLIENT_APPLICATION_IDS: ${{ vars.TAAS_ACCEPTED_CLIENT_APPLICATION_IDS }}
+      TAAS_BLOCKED_CLIENT_APPLICATION_IDS: ${{ vars.TAAS_BLOCKED_CLIENT_APPLICATION_IDS }}
+      COMMIT: ${{ needs.check.outputs.commit }}
+      CHECKED_ATTEMPT: ${{ needs.check.outputs.attempt }}
+      RUN_NAME: ${{ github.run_number }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+
+      # Before anything is created or changed. An unset variable arrives as an empty string, which Bicep would accept.
+      - name: Check the settings
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          # GitHub can run this job again without the one above, which looks for settings outside the environment.
+          if [ "$CHECKED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]; then
+            echo "::error::Choose Re-run all jobs, or start a new run: this job can't be run again on its own."
+            exit 1
+          fi
+          bad=0
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_RESOURCE_GROUP \
+            TAAS_ENTRA_CLIENT_ID TAAS_EXTERNAL_EMAIL_DOMAINS; do
+            if [ -z "${!name}" ]; then echo "::error::The environment taas-mcp has no variable $name."; bad=1; fi
+          done
+          case "$TAAS_TICKETING_REGION" in
+            US | EU | AUS) ;;
+            *) echo "::error::TAAS_TICKETING_REGION must be US, EU or AUS."; bad=1 ;;
+          esac
+          if ! [[ "$TAAS_NAME_PREFIX" =~ ^([a-z][a-z0-9]{2,11})?$ ]]; then
+            echo "::error::TAAS_NAME_PREFIX must be 3 to 12 lowercase letters or digits, starting with a letter."; bad=1
+          fi
+          if ! [[ "$TAAS_ENVIRONMENT" =~ ^([a-z0-9]{2,8})?$ ]]; then
+            echo "::error::TAAS_ENVIRONMENT must be 2 to 8 lowercase letters or digits."; bad=1
+          fi
+          if ! [[ "$TAAS_MIN_REPLICAS" =~ ^[01]?$ ]]; then echo "::error::TAAS_MIN_REPLICAS must be 0 or 1."; bad=1; fi
+
+          # The server checks the rest when it starts, which is after everything in Azure has been changed.
+          guid='[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}'
+          zeros=00000000-0000-0000-0000-000000000000
+          if ! [[ "$TAAS_ENTRA_CLIENT_ID" =~ ^($guid)?$ ]]; then
+            echo "::error::TAAS_ENTRA_CLIENT_ID must be the app's application ID (a GUID)."; bad=1
+          fi
+          for name in TAAS_ACCEPTED_CLIENT_APPLICATION_IDS TAAS_BLOCKED_CLIENT_APPLICATION_IDS; do
+            if ! [[ "${!name}," =~ ^([[:space:]]*($guid)?[[:space:]]*,)+$ ]] || [[ "${!name}" == *"$zeros"* ]]; then
+              echo "::error::$name must be application IDs (GUIDs), separated by commas."; bad=1
+            fi
+          done
+          url='https?://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(:([1-9][0-9]{0,3}|[1-5][0-9]{4}))?(/[^[:space:]?#]*)?'
+          if ! [[ "$TAAS_PUBLIC_BASE_URL" =~ ^($url)?$ ]]; then
+            echo "::error::TAAS_PUBLIC_BASE_URL must be a whole address, such as https://mcp.contoso.com."; bad=1
+          fi
+          # By region and city only: the server knows older names such as US/Central too, but this machine may not have them
+          # to check against.
+          zone='UTC|(Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Etc|Europe|Indian|Pacific)/[A-Za-z0-9_+/-]+'
+          if ! [[ "$TAAS_DEFAULT_TIME_ZONE_ID" =~ ^($zone)?$ ]] ||
+             { [ -n "$TAAS_DEFAULT_TIME_ZONE_ID" ] && [ ! -f "/usr/share/zoneinfo/$TAAS_DEFAULT_TIME_ZONE_ID" ]; }; then
+            echo "::error::TAAS_DEFAULT_TIME_ZONE_ID must be a time zone by region and city, such as America/Chicago."; bad=1
+          fi
+          id=$TAAS_SERVICE_ACCOUNT_ID email=$TAAS_SERVICE_ACCOUNT_EMAIL
+          if [ -n "$id$TAAS_SERVICE_ACCOUNT_NAME$email" ]; then
+            label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+            address="[A-Za-z0-9_%+'-]+(\\.[A-Za-z0-9_%+'-]+)*@($label\\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+            if [ -z "$TAAS_SERVICE_ACCOUNT_NAME" ] || ! [[ "$email" =~ ^$address$ ]] ||
+               { ! [[ "$id" =~ ^$guid$ && "$id" != "$zeros" ]] && [ "${id,,}" != "${email,,}" ]; }; then
+              echo "::error::Set all of TAAS_SERVICE_ACCOUNT_ID (the account's Entra object ID), _NAME and _EMAIL (one plain address), or none."; bad=1
+            fi
+          fi
+          exit "$bad"
+      - name: Check TAAS_EXTERNAL_EMAIL_DOMAINS
+        shell: pwsh
+        run: ./infra/scripts/Test-ExternalEmailDomains.ps1 -Value $env:TAAS_EXTERNAL_EMAIL_DOMAINS
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      # Prints the subject claim that the app's federated credential has to match.
+      - name: Sign in to Azure
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy the core resources
+        env:
+          TICKETING_API_KEY: ${{ secrets.TICKETING_API_KEY }}
+        run: |
+          set -euo pipefail
+          # An empty setting is left out, so that the template's own default applies. In a file, because the Azure CLI
+          # replaces a value like @name on its command line with the contents of the file of that name, if there is one.
+          params='{}'
+          add() {
+            if [ -n "$2" ]; then params=$(jq -c --arg name "$1" --arg value "$2" '.[$name].value = $value' <<< "$params"); fi
+          }
+          add namePrefix "$TAAS_NAME_PREFIX"
+          add environmentName "$TAAS_ENVIRONMENT"
+          add ticketingApiKey "$TICKETING_API_KEY"
+          trap 'rm -f "$RUNNER_TEMP/core-parameters.json"' EXIT   # the API key is in it
+          jq '{parameters: .}' <<< "$params" > "$RUNNER_TEMP/core-parameters.json"
+
+          # Kept in a file for the steps below, not printed: one output is a connection string.
+          az deployment group create --name "core-$RUN_NAME" --resource-group "$AZURE_RESOURCE_GROUP" \
+            --template-file infra/core.bicep --parameters "$RUNNER_TEMP/core-parameters.json" \
+            --query properties.outputs --output json > "$RUNNER_TEMP/core.json"
+
+      - name: Build and push the image
+        id: image
+        run: |
+          set -euo pipefail
+          core() { jq -er ".$1.value" "$RUNNER_TEMP/core.json"; }
+          registry=$(core registryName)
+          server=$(core registryLoginServer)
+          # The attempt too: a tag used before would leave the old revision running.
+          tag="${COMMIT:0:12}-$RUN_NAME"
+
+          SDK_CONTAINER_REGISTRY_PWORD=$(az acr login --name "$registry" --expose-token --query accessToken --output tsv)
+          echo "::add-mask::$SDK_CONTAINER_REGISTRY_PWORD"
+          export SDK_CONTAINER_REGISTRY_PWORD
+          export SDK_CONTAINER_REGISTRY_UNAME=00000000-0000-0000-0000-000000000000
+
+          dotnet publish src/TeamsWork.Ticketing.Mcp/TeamsWork.Ticketing.Mcp.csproj -c Release --os linux --arch x64 \
+            /t:PublishContainer -p:ContainerRegistry="$server" -p:ContainerRepository=teamswork-taas-mcp \
+            -p:ContainerImageTags="$tag" -p:InformationalVersion="$tag+$COMMIT"
+          echo "name=$server/teamswork-taas-mcp:$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy the app
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          set -euo pipefail
+          core() { jq -er ".$1.value" "$RUNNER_TEMP/core.json"; }
+          case "$TAAS_TICKETING_REGION" in
+            US) ticketing_url=https://teamswork.azure-api.net/ticketing/v1 ;;
+            EU) ticketing_url=https://ticketing-apim-eu.azure-api.net/ticketing/v1 ;;
+            AUS) ticketing_url=https://ticketing-apim-aus.azure-api.net/ticketing/v1 ;;
+          esac
+
+          # Read before use, so that one the core deployment didn't return stops the run here.
+          apps_environment=$(core containerAppsEnvironmentName)
+          identity=$(core identityId)
+          server=$(core registryLoginServer)
+          key_uri=$(core apiKeySecretUri)
+          insights=$(core applicationInsightsConnectionString)
+
+          # As for the core resources.
+          params='{}'
+          add() {
+            if [ -n "$2" ]; then params=$(jq -c --arg name "$1" --arg value "$2" '.[$name].value = $value' <<< "$params"); fi
+          }
+          add namePrefix "$TAAS_NAME_PREFIX"
+          add environmentName "$TAAS_ENVIRONMENT"
+          add containerImage "$IMAGE"
+          add containerAppsEnvironmentName "$apps_environment"
+          add identityId "$identity"
+          add registryLoginServer "$server"
+          add apiKeySecretUri "$key_uri"
+          add applicationInsightsConnectionString "$insights"
+          add entraTenantId "$AZURE_TENANT_ID"
+          add entraClientId "$TAAS_ENTRA_CLIENT_ID"
+          add publicBaseUrl "$TAAS_PUBLIC_BASE_URL"
+          add ticketingBaseUrl "$ticketing_url"
+          add defaultTimeZoneId "$TAAS_DEFAULT_TIME_ZONE_ID"
+          add serviceAccountId "$TAAS_SERVICE_ACCOUNT_ID"
+          add serviceAccountName "$TAAS_SERVICE_ACCOUNT_NAME"
+          add serviceAccountEmail "$TAAS_SERVICE_ACCOUNT_EMAIL"
+          add externalEmailDomains "$TAAS_EXTERNAL_EMAIL_DOMAINS"
+          add acceptedClientApplicationIds "$TAAS_ACCEPTED_CLIENT_APPLICATION_IDS"
+          add blockedClientApplicationIds "$TAAS_BLOCKED_CLIENT_APPLICATION_IDS"
+          add minReplicas "$TAAS_MIN_REPLICAS"
+          # The template wants a number there.
+          jq '{parameters: (if .minReplicas then .minReplicas.value |= tonumber else . end)}' <<< "$params" \
+            > "$RUNNER_TEMP/app-parameters.json"
+
+          az deployment group create --name "app-$RUN_NAME" --resource-group "$AZURE_RESOURCE_GROUP" \
+            --template-file infra/app.bicep --parameters "$RUNNER_TEMP/app-parameters.json" \
+            --query properties.outputs --output json > "$RUNNER_TEMP/app.json"
+
+      # Until the new revision is ready the old one keeps answering, so a new one that never starts would pass the checks
+      # of the endpoint below.
+      - name: Wait for the new revision
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          set -euo pipefail
+          app=$(jq -er .containerAppName.value "$RUNNER_TEMP/app.json")
+          for _ in $(seq 1 30); do
+            ready=$(az containerapp show --resource-group "$AZURE_RESOURCE_GROUP" --name "$app" \
+              --query properties.latestReadyRevisionName --output tsv)
+            if [ -n "$ready" ]; then
+              running=$(az containerapp revision show --resource-group "$AZURE_RESOURCE_GROUP" --name "$app" \
+                --revision "$ready" --query "properties.template.containers[0].image" --output tsv)
+              if [ "$running" = "$IMAGE" ]; then echo "Ready: $ready"; exit 0; fi
+            fi
+            sleep 10
+          done
+          echo "::error::The new revision isn't ready after five minutes. An earlier one, if there is one, still answers. See its logs: az containerapp logs show -g $AZURE_RESOURCE_GROUP -n $app --type system"
+          exit 1
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          base="https://$(jq -er .containerAppFqdn.value "$RUNNER_TEMP/app.json")"
+
+          # The app may have scaled to zero again, so the first answer can take a while.
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$base/healthz" || true)
+            if [ "$code" = 200 ]; then echo "/healthz answers 200"; break; fi
+            if [ "$i" = 30 ]; then echo "::error::/healthz answered $code, not 200. See the container app's logs in the Azure portal."; exit 1; fi
+            sleep 5
+          done
+
+          headers=$(curl -sS -D - -o /dev/null --max-time 30 -X POST "$base/mcp" \
+            -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}')
+          grep -qi '^HTTP/.* 401' <<< "$headers" || { echo "::error::/mcp must answer 401 without a token."; echo "$headers"; exit 1; }
+          grep -qi 'resource_metadata=' <<< "$headers" || { echo "::error::The 401 from /mcp doesn't say where to sign in."; echo "$headers"; exit 1; }
+          echo "/mcp asks for a sign-in (401)"
+
+          # The address the server gives its clients, which refuse one that differs from the one they were set up with.
+          public=${TAAS_PUBLIC_BASE_URL:-$base}
+          while [[ "$public" == */ ]]; do public=${public%/}; done
+          echo "Deployed \`$COMMIT\` of $SOURCE_REPOSITORY. MCP endpoint: $public/mcp" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$public" != "$base" ]; then echo "The app itself answers at $base." >> "$GITHUB_STEP_SUMMARY"; fi
