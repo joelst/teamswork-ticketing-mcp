@@ -3,6 +3,7 @@ using System.Diagnostics.Metrics;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using TeamsWork.Ticketing.Mcp.Observability;
 using TeamsWork.Ticketing.Mcp.Ticketing;
@@ -222,6 +223,27 @@ public sealed class AgentOutputTests
         Assert.Equal(expected, result.GetProperty("items").GetArrayLength());
         Assert.Equal(5 - expected, result.TryGetProperty("notReached", out JsonElement rest) ? rest.GetArrayLength() : 0);
         Assert.Equal(expected < 5, result.TryGetProperty("hint", out JsonElement hint) && hint.GetString()!.StartsWith("Time ran out", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_api_too_slow_to_read_any_ticket_is_a_failed_call()
+    {
+        var clock = new Clock();
+        var handler = new FakeHttpHandler();
+        foreach (int n in new[] { 1, 2 })
+        {
+            handler.Enqueue(_ =>
+            {
+                clock.Advance(TimeSpan.FromSeconds(12));
+                return ToolHost.Ok($$"""{"items":[{"id":"{{Id(n)}}","ticketNo":{{n}}}]}""");
+            });
+        }
+
+        (TicketingClient client, InstanceCache cache, var options) = NewToolsTests.Build(handler);
+        McpException ex = await Assert.ThrowsAsync<McpException>(() => new LookupTools(client, cache, options, clock).GetTicketBrief(
+            tickets: ["1", "2", "3"], activities: 0, cancellationToken: TestContext.Current.CancellationToken));
+
+        Assert.Contains("too slowly", ex.Message, StringComparison.Ordinal);
     }
 
     private sealed class Clock : TimeProvider
