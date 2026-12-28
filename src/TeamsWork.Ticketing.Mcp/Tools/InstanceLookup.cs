@@ -418,25 +418,21 @@ internal sealed partial class InstanceLookup
 
     /// <summary>
     /// A tag written with its category, "Category: Tag" (the category by name or ID), or null when the text doesn't start
-    /// with a category. For a text that isn't a tag as it stands: one with a colon of its own comes first.
+    /// with a category. For a text that isn't a tag as it stands: one with a colon of its own comes first. The longest
+    /// category counts, then one with that ID before one of that name, then an active one before a deleted one. Adding and
+    /// removing both ask with the deleted categories too, so that a text means the same tag in either.
     /// </summary>
-    internal static TagRef? Qualified(string text, IEnumerable<TagCategory> categories)
-    {
-        TagRef? best = null;
-        int longest = 0;
-        foreach (TagCategory category in categories.Where(c => c.Id is not null))
-        {
-            foreach (string name in new[] { category.Text, category.Id }.OfType<string>().Where(n => n.Length > longest))
-            {
-                if (text.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase) && Blank(text[(name.Length + 1)..]) is string rest)
-                {
-                    (best, longest) = (new TagRef { TagCategoryId = category.Id, Text = rest }, name.Length);
-                }
-            }
-        }
+    internal static TagRef? Qualified(string text, IEnumerable<TagCategory> categories) =>
+        categories.Where(c => c.Id is not null)
+            .SelectMany(c => new[] { (Name: c.Id, IsId: true, Category: c), (Name: c.Text, IsId: false, Category: c) })
+            .Where(n => !string.IsNullOrEmpty(n.Name) && text.StartsWith(n.Name + ":", StringComparison.OrdinalIgnoreCase) && Blank(text[(n.Name.Length + 1)..]) is not null)
+            .OrderByDescending(n => n.Name!.Length).ThenByDescending(n => n.IsId).ThenBy(n => n.Category.Deleted == true)
+            .Select(n => new TagRef { TagCategoryId = n.Category.Id, Text = text[(n.Name!.Length + 1)..].Trim() })
+            .FirstOrDefault();
 
-        return best;
-    }
+    // A tag's text, and that with room for a category before it.
+    internal const int TagChars = 256;
+    private const int QualifiedTagChars = 2 * TagChars + 8;
 
     /// <summary>
     /// Accepts a category ID or name, and a tag's text in any case; returns the canonical ID and text. The category may be
@@ -444,21 +440,32 @@ internal sealed partial class InstanceLookup
     /// </summary>
     internal static TicketTag MatchTag(TagRef tag, int index, IReadOnlyList<TagCategory> categories, string paramName = "tags")
     {
-        string text = ToolValidation.RequireText(tag.Text, $"{paramName}[{index}].text", 256);
         List<TagCategory> active = categories.Where(c => c.Deleted != true).ToList();
         if (Blank(tag.TagCategoryId) is null)
         {
-            var owners = active
-                .Where(c => c.Id is not null && (c.Tags ?? []).Any(t => t.Deleted != true && Same(t.Text, text)))
-                .ToList();
-            TagRef? qualified = Qualified(text, active);
+            string text = ToolValidation.RequireText(tag.Text, $"{paramName}[{index}].text", QualifiedTagChars);
+            bool Has(TagCategory c, string wanted) => c.Id is not null && (c.Tags ?? []).Any(t => t.Deleted != true && Same(t.Text, wanted));
+            List<TagCategory> owners = active.Where(c => Has(c, text)).ToList();
+
+            // A text that was a tag itself is read as that when it is removed, so here it isn't taken for another category's.
+            bool listed = TagEdits.IsListed(text, categories);
+            TagRef? qualified = listed ? null : Qualified(text, categories);
+            if (qualified is null)
+            {
+                ToolValidation.RequireText(text, $"{paramName}[{index}].text", TagChars);
+            }
+
+            // The tag there is to add, when what the text says is a deleted one.
+            string Instead() => Qualified(text, active) is TagRef other && active.Find(c => c.Id == other.TagCategoryId && Has(c, other.Text)) is TagCategory its
+                ? $" If you mean the tag '{other.Text}' of '{its.Text}', write {TagEdits.WithCategory(its, other.Text, categories)}."
+                : "";
+
             return owners.Count switch
             {
-                1 => MatchTag(tag with { TagCategoryId = owners[0].Id }, index, categories, paramName),
-                // A text that was a tag itself is read as that when it is removed, so here it isn't taken for another category's.
-                0 when TagEdits.IsListed(text, categories) => throw Miss(
-                    $"'{paramName}[{index}].text' '{text}' was deleted from the help desk's tags, so it can't be added." +
-                    (qualified is null ? "" : $" If you mean the tag '{qualified.Text}', write it as {TagEdits.AsObject(qualified.Text, qualified.TagCategoryId!)}.")),
+                1 => MatchTag(new TagRef { TagCategoryId = owners[0].Id, Text = text }, index, categories, paramName),
+                0 when listed => throw Miss($"'{paramName}[{index}].text' '{text}' was deleted from the help desk's tags, so it can't be added.{Instead()}"),
+                0 when qualified is not null && categories.FirstOrDefault(c => c.Id == qualified.TagCategoryId) is { Deleted: true } gone => throw Miss(
+                    $"'{paramName}[{index}].text' '{text}' names the tag '{qualified.Text}' of the category '{gone.Text}', which was deleted, so it can't be added.{Instead()}"),
                 0 when qualified is not null => MatchTag(qualified, index, categories, paramName),
                 0 => throw Miss($"'{paramName}[{index}].text' '{text}' isn't a tag in any category. list_tag_categories lists them."),
                 _ => throw new McpException(
@@ -467,6 +474,7 @@ internal sealed partial class InstanceLookup
             };
         }
 
+        string tagText = ToolValidation.RequireText(tag.Text, $"{paramName}[{index}].text", TagChars);
         string category = ToolValidation.RequireText(tag.TagCategoryId, $"{paramName}[{index}].tagCategoryId", 256);
 
         TagCategory? match = active.FirstOrDefault(c => string.Equals(c.Id, category, StringComparison.Ordinal))
@@ -479,12 +487,12 @@ internal sealed partial class InstanceLookup
         }
 
         List<string> tagTexts = (match.Tags ?? []).Where(t => t.Deleted != true && t.Text is not null).Select(t => t.Text!).ToList();
-        string? canonical = tagTexts.FirstOrDefault(t => string.Equals(t, text, StringComparison.Ordinal))
-                            ?? tagTexts.FirstOrDefault(t => Same(t, text));
+        string? canonical = tagTexts.FirstOrDefault(t => string.Equals(t, tagText, StringComparison.Ordinal))
+                            ?? tagTexts.FirstOrDefault(t => Same(t, tagText));
         return canonical is not null
             ? new TicketTag(match.Id, canonical)
             : throw Miss(
-                $"'{paramName}[{index}].text' '{text}' is not a tag in category '{match.Text}'. Tags there: " +
+                $"'{paramName}[{index}].text' '{tagText}' is not a tag in category '{match.Text}'. Tags there: " +
                 (tagTexts.Count == 0 ? "(none)" : string.Join(", ", tagTexts.Take(30)) + (tagTexts.Count > 30 ? ", ..." : "")) + ".");
     }
 
@@ -683,8 +691,8 @@ internal sealed partial class InstanceLookup
     /// <summary>
     /// A ticket's custom field values as the tools take them, for showing: each field by its title, and a list's options
     /// by their texts, where the API gives IDs and keys that mean nothing to an agent. An ID or key stays where the title
-    /// or text wouldn't lead back to it (two fields share the title, or it isn't in the settings), so what is
-    /// shown whole can be passed to a tool as it is.
+    /// or text wouldn't lead back to it (two fields share the title, or it isn't in the settings), or where the ticket
+    /// has another value by that title, so what is shown whole can be passed to a tool as it is.
     /// </summary>
     internal static JsonNode? NamedCustomFields(JsonElement values, Instance? instance)
     {
@@ -698,7 +706,9 @@ internal sealed partial class InstanceLookup
         foreach (JsonProperty value in values.EnumerateObject())
         {
             FieldDefinition? field = fields.Find(f => string.Equals(f.Field.Id, value.Name, StringComparison.OrdinalIgnoreCase));
-            named[TitleOf(field, fields) ?? value.Name] = field is { Conflicting: false } && TypeKey(field.Field) == "list"
+            string? title = TitleOf(field, fields);
+            bool taken = title is not null && (named.ContainsKey(title) || values.EnumerateObject().Any(v => string.Equals(v.Name, title, StringComparison.OrdinalIgnoreCase)));
+            named[taken ? value.Name : title ?? value.Name] = field is { Conflicting: false } && TypeKey(field.Field) == "list"
                 ? OptionTexts(OptionsOf(field.Field), value.Value)
                 : JsonNode.Parse(value.Value.GetRawText());
         }

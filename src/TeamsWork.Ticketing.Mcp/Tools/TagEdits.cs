@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using ModelContextProtocol;
 using TeamsWork.Ticketing.Mcp.Ticketing.Models;
 
@@ -97,14 +96,14 @@ internal static class TagEdits
                 {
                     throw new McpException(
                         $"removeTags[{i}] '{whole.Trim()}' could be two tags: the ticket has one with that text, which the help desk no longer lists, and it " +
-                        $"also reads as a category and its tag. For the category's tag, write {AsObject(qualified.Text, qualified.TagCategoryId!)}; for the other, " +
-                        (categories.Any(c => c.Id == literal.TagCategoryId) ? $"{AsObject(literal.Text, literal.TagCategoryId)}." : "pass the whole list in 'tags' without it."));
+                        $"also reads as a category and its tag. For the category's tag, write {WithCategory(categories.First(c => c.Id == qualified.TagCategoryId), qualified.Text, categories, current)}; for the other, " +
+                        (categories.FirstOrDefault(c => c.Id == literal.TagCategoryId) is TagCategory its ? $"{WithCategory(its, literal.Text, categories, current)}." : "pass the whole list in 'tags' without it."));
                 }
 
                 r = qualified;
             }
 
-            string text = ToolValidation.RequireText(r.Text, $"removeTags[{i}].text", 256);
+            string text = ToolValidation.RequireText(r.Text, $"removeTags[{i}].text", InstanceLookup.TagChars);
             string? category = string.IsNullOrWhiteSpace(r.TagCategoryId) ? null : CategoryId(r.TagCategoryId.Trim(), $"removeTags[{i}].tagCategoryId", categories);
             return (Text: text, Category: category);
         }).ToList();
@@ -122,7 +121,7 @@ internal static class TagEdits
                 List<TagCategory> known = categories.Where(c => c.Id is not null && owners.Contains(c.Id)).ToList();
                 throw new McpException(
                     $"The ticket has '{text}' in more than one category ({string.Join(", ", owners.Select(id => known.Find(c => c.Id == id)?.Text ?? id))}); " +
-                    (known.Count > 0 ? $"write it with the category you mean, as in {WithCategory(known[0], text, categories)}." : "pass the whole list in 'tags' instead."));
+                    (known.Count > 0 ? $"write it with the category you mean, as in {WithCategory(known[0], text, categories, current)}." : "pass the whole list in 'tags' instead."));
             }
         }
 
@@ -161,18 +160,18 @@ internal static class TagEdits
 
     /// <summary>
     /// How to write a tag with its category so that it is read as that, for an error to suggest: 'Name: Tag', or with the
-    /// category's ID where the name would make another tag or category of it, or else as an object.
+    /// category's ID where the name would make another tag or category of it, or else with other spaces after the colon,
+    /// which make it another text but the same tag. Always text, as that is all the listed inputs take.
     /// </summary>
-    internal static string WithCategory(TagCategory category, string text, IReadOnlyList<TagCategory> categories)
+    /// <param name="onTicket">The tags of the ticket the text is for, none of which it may be (see <see cref="Apply"/>).</param>
+    internal static string WithCategory(TagCategory category, string text, IReadOnlyList<TagCategory> categories, IReadOnlyList<TicketTag>? onTicket = null)
     {
-        string? clear = new[] { category.Text, category.Id }.OfType<string>().Select(name => $"{name}: {text}").FirstOrDefault(whole =>
-            !IsListed(whole, categories) &&
+        IEnumerable<string> ways = new[] { ": ", ":", ":  " }.SelectMany(colon => new[] { category.Text, category.Id }.OfType<string>().Select(name => $"{name}{colon}{text}"));
+        string? clear = ways.FirstOrDefault(whole =>
+            !IsListed(whole, categories) && onTicket?.Any(t => Same(t.Text, whole)) != true &&
             InstanceLookup.Qualified(whole, categories) is TagRef read && read.TagCategoryId == category.Id && Same(read.Text, text));
-        return clear is not null ? $"'{clear}'" : AsObject(text, category.Id!);
+        return $"'{clear ?? $"{category.Id}: {text}"}'";
     }
-
-    internal static string AsObject(string text, string categoryId) =>
-        ToolJson.Serialize(new JsonObject { ["text"] = text, ["tagCategoryId"] = categoryId });
 
     private static string CategoryId(string given, string paramName, IReadOnlyList<TagCategory> categories) =>
         FindCategory(given, categories)?.Id

@@ -123,23 +123,45 @@ public sealed class LookupTools
     private async Task<JsonObject> BriefsAsync(IReadOnlyList<string> tickets, BriefReader reader, int? timezoneOffset, CancellationToken reading, CancellationToken cancellationToken)
     {
         ToolValidation.MaxCount(tickets, "tickets", MaxBriefs);
-        List<string> given = tickets.Select(t => t?.Trim() ?? "").ToList();   // each is checked where it is looked up
+        List<string> given = tickets.Select(t => t?.Trim() ?? "").ToList();   // each is checked by itself below
         var read = new Brief?[given.Count];
         var failed = new Exception?[given.Count];
         long started = _time.GetTimestamp();
 
-        // Numbers one after another. Together they may read what one lookup may, and each that needs one gets an even part of
-        // what is left: one that isn't there can take all it is given.
-        bool NeedsLookup(string reference) =>
-            !Guid.TryParse(reference, out _) && !(TicketRefs.BareNumber(reference) is int number && _cache.Numbers.TryGet(number, out _));
-
+        // What each entry is comes first, so that the numbers left to look up are known: only they share the lookups.
         var ids = new Guid?[given.Count];
+        var numbers = new int?[given.Count];
+        var refs = new TicketRefs(_client, _cache, _options);
+        for (int i = 0; i < given.Count && !Stop(); i++)
+        {
+            await TryAsync(i, async () =>
+            {
+                (ids[i], int number) = await refs.ReadAsync(given[i], timezoneOffset, reading, "tickets");
+                numbers[i] = ids[i] is null ? number : null;
+            });
+        }
+
+        // Then the numbers, one after another. Together they may read what one lookup may, and each that needs one gets an
+        // even part of what is left: one that isn't there can take all it is given.
+        bool NeedsLookup(int i) => numbers[i] is int number && Array.IndexOf(numbers, number) == i && !_cache.Numbers.TryGet(number, out _);
+
         int rows = _options.MaxScanTickets;
         for (int i = 0; i < given.Count && !Stop(); i++)
         {
-            int part = rows / Math.Max(1, given.Skip(i).Count(NeedsLookup));
+            if (numbers[i] is not int number)
+            {
+                continue;
+            }
+
+            if (Array.IndexOf(numbers, number) is int first && first < i)
+            {
+                (ids[i], failed[i]) = (ids[first], failed[first]);
+                continue;
+            }
+
+            int part = rows / Math.Max(1, Enumerable.Range(i, given.Count - i).Count(NeedsLookup));
             var budget = new TicketRefs.LookupBudget(part);
-            await TryAsync(i, async () => ids[i] = await new TicketRefs(_client, _cache, _options, budget).ResolveAsync(given[i], timezoneOffset, reading, "tickets"));
+            await TryAsync(i, async () => ids[i] = await new TicketRefs(_client, _cache, _options, budget).FindAsync(number, timezoneOffset, reading));
             rows -= part - budget.Left;
         }
 
@@ -225,7 +247,8 @@ public sealed class LookupTools
 
         static bool IsQuota(Exception? ex) => ex is TicketingApiException { IsRateLimited: true };
 
-        bool Stop() => failed.Any(IsQuota) || _time.GetElapsedTime(started) >= BulkTools.TimeBudget;
+        // Time counts only with several tickets, as for BriefsDeadline: with one, a late answer loses nothing already read.
+        bool Stop() => failed.Any(IsQuota) || (given.Count > 1 && _time.GetElapsedTime(started) >= BulkTools.TimeBudget);
 
         async Task TryAsync(int i, Func<Task> action)
         {

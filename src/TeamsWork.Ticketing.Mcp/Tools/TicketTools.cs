@@ -84,8 +84,12 @@ public sealed class TicketTools
             }
 
             string? extra = ToolValidation.OptionalSelect(select);
-            StateFilter? filter = (state ?? olderName) is string wanted ? await StateFilterAsync(wanted, timezoneOffset, cancellationToken) : null;
-            if (differ && !string.Equals(filter?.StatusId, (await StateFilterAsync(olderName!, timezoneOffset, cancellationToken)).StatusId, StringComparison.OrdinalIgnoreCase))
+
+            // The settings (cached) name states and custom fields. Read when first needed and at most once, even if they can't be
+            // read, as a failure isn't cached.
+            var settings = new Lazy<Task<Instance?>>(() => WorkflowStatus.InstanceAsync(_cache, _client, timezoneOffset, cancellationToken));
+            StateFilter? filter = (state ?? olderName) is string wanted ? StateFilterFor(wanted, (await settings.Value)?.Workflows) : null;
+            if (differ && !string.Equals(filter?.StatusId, StateFilterFor(olderName!, (await settings.Value)?.Workflows).StatusId, StringComparison.OrdinalIgnoreCase))
             {
                 throw new McpException("'status' and 'statusId' name different states; pass only 'status'.");
             }
@@ -120,11 +124,8 @@ public sealed class TicketTools
                 isResolved is null ? filter?.Hint : null,
                 r.ContinuationToken is null ? null : "More results are available: call again with the same filters and this continuationToken.",
             }.OfType<string>());
-            JsonElement? workflows = await WorkflowStatus.WorkflowsForLabelsAsync(items, _cache, _client, timezoneOffset, cancellationToken);
-            // Custom fields come by ID; the settings (cached) have their titles.
-            Instance? instance = items.Any(t => t.CustomFields is { ValueKind: JsonValueKind.Object })
-                ? await WorkflowStatus.InstanceAsync(_cache, _client, timezoneOffset, cancellationToken)
-                : null;
+            JsonElement? workflows = WorkflowStatus.NeedLabels(items) ? (await settings.Value)?.Workflows : null;
+            Instance? instance = items.Any(t => t.CustomFields is { ValueKind: JsonValueKind.Object }) ? await settings.Value : null;
             List<JsonObject> rows = items.Select(t => TicketViews.Row(t, content: extra is not null, workflows, instance: instance)).ToList();
             return new PageResult<JsonObject>(rows, rows.Count, r.ItemCount, r.ContinuationToken, hint.Length > 0 ? hint : null);
         });
@@ -413,10 +414,8 @@ public sealed class TicketTools
     /// The statusId to send for a state named by label or ID. The instance's custom states let a label be turned into
     /// its ID and a typo be refused rather than quietly match nothing; if they can't be read, the value goes as given.
     /// </summary>
-    private async Task<StateFilter> StateFilterAsync(string state, int? timezoneOffset, CancellationToken cancellationToken)
+    private static StateFilter StateFilterFor(string state, JsonElement? workflows)
     {
-        JsonElement? workflows = await WorkflowStatus.InstanceWorkflowsAsync(_cache, _client, timezoneOffset, cancellationToken);
-
         string id = WorkflowStatus.ResolveFilter(state, workflows, "status");
         // Names may carry an ID ("Open (ID s2)"), so the chosen state is left out by its ID as well as by its name.
         List<string> others = WorkflowStatus.StateNames(workflows)

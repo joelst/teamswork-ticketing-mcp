@@ -30,6 +30,9 @@ internal sealed partial class TicketRefs
     private readonly TicketingOptions _options;
     private readonly LookupBudget? _budget;
 
+    // Read once for all the prefixes checked: a failed read isn't cached, so each would repeat it.
+    private Task<Instance>? _settings;
+
     /// <param name="budget">
     /// Rows the number lookups may read, shared by every lookup made through this instance (a batch's, say); without
     /// one, each lookup may read Ticketing:MaxScanTickets.
@@ -54,10 +57,20 @@ internal sealed partial class TicketRefs
     /// <summary>The ticket's UUID, or an error that says whether the ticket is certainly missing.</summary>
     public async Task<Guid> ResolveAsync(string? reference, int? timezoneOffset, CancellationToken cancellationToken, string paramName = "ticket")
     {
+        (Guid? id, int number) = await ReadAsync(reference, timezoneOffset, cancellationToken, paramName);
+        return id ?? await FindAsync(number, timezoneOffset, cancellationToken);
+    }
+
+    /// <summary>
+    /// What a reference names, before any lookup: a UUID, or the number to look up. Refuses what is no reference, and a
+    /// prefix that isn't this help desk's.
+    /// </summary>
+    public async Task<(Guid? Id, int Number)> ReadAsync(string? reference, int? timezoneOffset, CancellationToken cancellationToken, string paramName = "ticket")
+    {
         string given = ToolValidation.RequireText(reference, paramName, 64);
         if (Guid.TryParse(given, out Guid uuid) && uuid != Guid.Empty)
         {
-            return uuid;
+            return (uuid, 0);
         }
 
         (string? prefix, int number) = Parse(given, paramName);
@@ -66,6 +79,12 @@ internal sealed partial class TicketRefs
             await CheckPrefixAsync(prefix, number, given, timezoneOffset, cancellationToken);
         }
 
+        return (null, number);
+    }
+
+    /// <summary>The UUID of the ticket with this number, or an error as from <see cref="ResolveAsync"/>.</summary>
+    public async Task<Guid> FindAsync(int number, int? timezoneOffset, CancellationToken cancellationToken)
+    {
         if (_cache.Numbers.TryGet(number, out Guid known))
         {
             return known;
@@ -110,7 +129,8 @@ internal sealed partial class TicketRefs
     /// <summary>
     /// Takes a prefixed reference only when the prefix is this help desk's code, so a key from another system (OPS-123 in
     /// a tracker, say) can't act on this help desk's ticket 123. When the code isn't known (the API may not report one),
-    /// the prefix can't be checked, so the reference is refused and the number alone asked for.
+    /// the prefix can't be checked, so the reference is refused and the number alone asked for. Not when it is the quota
+    /// that ran out, which the number alone would meet as well: that error is the one to act on.
     /// </summary>
     private async Task CheckPrefixAsync(string prefix, int number, string given, int? timezoneOffset, CancellationToken cancellationToken)
     {
@@ -118,9 +138,9 @@ internal sealed partial class TicketRefs
         TicketingApiException? unread = null;
         try
         {
-            code = (await _cache.GetInstanceAsync(_client, timezoneOffset, refresh: false, cancellationToken)).Code?.Trim();
+            code = (await (_settings ??= _cache.GetInstanceAsync(_client, timezoneOffset, refresh: false, cancellationToken))).Code?.Trim();
         }
-        catch (TicketingApiException ex)
+        catch (TicketingApiException ex) when (!ex.IsRateLimited)
         {
             unread = ex;   // kept, so the log says the API failed rather than that the call was refused
         }

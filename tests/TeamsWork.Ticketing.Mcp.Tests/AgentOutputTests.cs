@@ -201,10 +201,15 @@ public sealed class AgentOutputTests
     }
 
     // Only a number that has to be looked up takes part of what the lookups may read.
-    [Fact]
-    public async Task Tickets_that_need_no_lookup_leave_it_all_to_the_one_that_does()
+    [Theory]
+    [InlineData("\"66666666-6666-6666-6666-000000000001\",\"66666666-6666-6666-6666-000000000002\",\"66666666-6666-6666-6666-000000000003\"")]
+    [InlineData("\"\",\" \",\"nonsense\",\"bad\"")]
+    [InlineData("\"#                                                                    1\"")]   // longer than a reference may be
+    [InlineData("\"OPS-1\",\"OPS-2\"")]   // may be another system's, so refused
+    [InlineData("\"#4000\",\"4000\"")]
+    public async Task Tickets_that_need_no_lookup_leave_it_all_to_the_one_that_does(string others)
     {
-        int[] pages = await PagesAsync($$"""{"tickets":["4000","{{Id(1)}}","{{Id(2)}}","{{Id(3)}}","{{Id(4)}}"],"activities":0}""");
+        int[] pages = await PagesAsync($$"""{"tickets":["4000",{{others}}],"activities":0}""");
         int[] alone = await PagesAsync("""{"ticket":"4000","activities":0}""");
 
         Assert.NotEmpty(pages);
@@ -234,6 +239,64 @@ public sealed class AgentOutputTests
             Assert.False(error, text);
             return [.. sizes];
         }
+    }
+
+    [Fact]
+    public async Task A_missing_number_given_twice_is_looked_up_once()
+    {
+        (int once, _) = await LookupsAsync("""{"tickets":["10","1"],"activities":0}""");
+        (int twice, JsonElement result) = await LookupsAsync("""{"tickets":["10","#10","1"],"activities":0}""");
+
+        Assert.Equal(once, twice);
+        Assert.Equal(1, Assert.Single(result.GetProperty("items").EnumerateArray()).GetProperty("ticketNo").GetInt32());
+        JsonElement[] errors = result.GetProperty("errors").EnumerateArray().ToArray();
+        Assert.Equal(["10", "#10"], errors.Select(e => e.GetProperty("ticket").GetString()));
+        Assert.All(errors, e => Assert.Contains("no ticket number 10", e.GetProperty("error").GetString(), StringComparison.Ordinal));
+
+        static async Task<(int Requests, JsonElement Result)> LookupsAsync(string arguments)
+        {
+            await using ToolHost host = await ToolHost.StartAsync(Desk);
+            (bool error, string text) = await host.CallAsync("get_ticket_brief", arguments);
+            Assert.False(error, text);
+            return (host.Requests.Count(r => r.Path.EndsWith("/tickets", StringComparison.Ordinal)), JsonDocument.Parse(text).RootElement);
+        }
+    }
+
+    // Without quota left the prefix can't be checked, but the number alone, which that refusal asks for, would do no better.
+    [Theory]
+    [InlineData("""{"ticket":"OPS-5"}""")]
+    [InlineData("""{"tickets":["OPS-5","6"]}""")]
+    public async Task A_prefix_not_checked_for_lack_of_quota_is_put_down_to_the_quota(string arguments)
+    {
+        await using ToolHost host = await ToolHost.StartAsync(Desk, new() { ["Ticketing:MaxUpstreamRequestsPerCallerPerMinute"] = "1" });
+        await host.CallAsync("list_tickets", "{}");
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", arguments);
+
+        Assert.True(error, text);
+        Assert.Contains("Wait a minute", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("prefix", text, StringComparison.Ordinal);
+        Assert.Single(host.Requests);
+    }
+
+    // The same for a list, whose filter, state labels and field titles all come from the settings, and for the prefixes of numbers.
+    [Theory]
+    [InlineData("list_tickets", """{"status":"Open","select":"customFields"}""", 1)]
+    [InlineData("list_tickets", """{"select":"customFields"}""", 1)]
+    [InlineData("list_tickets", """{"status":"Open","statusId":"s2"}""", 1)]
+    [InlineData("list_tickets", """{"title":"plain"}""", 0)]
+    [InlineData("get_ticket_brief", """{"tickets":["OPS-1","OPS-2","OPS-3"]}""", 1)]
+    public async Task Settings_that_cannot_be_read_are_not_asked_for_again(string tool, string arguments, int reads)
+    {
+        await using ToolHost host = await ToolHost.StartAsync(r =>
+            r.RequestUri!.AbsolutePath.EndsWith("/instance", StringComparison.Ordinal) ? FakeHttpHandler.Json(HttpStatusCode.Forbidden, "{}")
+            : !r.RequestUri.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal) ? null
+            : TestFactory.Query(r.RequestUri).ContainsKey("title") ? ToolHost.Ok($$"""{"items":[{"id":"{{Id(1)}}","ticketNo":1,"status":"Open"}],"itemCount":1}""")
+            : ToolHost.Ok($$$"""{"items":[{"id":"{{{Id(1)}}}","ticketNo":1,"status":"s2","customFields":{"{{{Device}}}":["o1"]}}],"itemCount":1}"""));
+
+        await host.CallAsync(tool, arguments);
+
+        Assert.Equal(reads, host.Requests.Count(r => r.Path.EndsWith("/instance", StringComparison.Ordinal)));
     }
 
     // A failed read of the settings isn't cached, so tickets read one by one would each repeat it.
@@ -277,6 +340,26 @@ public sealed class AgentOutputTests
         Assert.Equal(expected, result.GetProperty("items").GetArrayLength());
         Assert.Equal(5 - expected, result.TryGetProperty("notReached", out JsonElement rest) ? rest.GetArrayLength() : 0);
         Assert.Equal(expected < 5, result.TryGetProperty("hint", out JsonElement hint) && hint.GetString()!.StartsWith("Time ran out", StringComparison.Ordinal));
+    }
+
+    // With one ticket there is nothing read that a late answer would lose, whichever way it is given.
+    [Fact]
+    public async Task A_list_of_one_is_read_however_long_its_lookup_took()
+    {
+        var clock = new Clock();
+        var handler = new FakeHttpHandler();
+        handler.Enqueue(_ =>
+        {
+            clock.Advance(TimeSpan.FromSeconds(21));
+            return ToolHost.Ok($$"""{"items":[{"id":"{{Id(1)}}","ticketNo":1}]}""");
+        });
+        handler.Enqueue(HttpStatusCode.OK, $$$"""{"item":{"id":"{{{Id(1)}}}","ticketNo":1}}""");
+
+        (TicketingClient client, InstanceCache cache, var options) = NewToolsTests.Build(handler);
+        string text = await new LookupTools(client, cache, options, clock).GetTicketBrief(
+            tickets: ["1"], activities: 0, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, Assert.Single(JsonDocument.Parse(text).RootElement.GetProperty("items").EnumerateArray()).GetProperty("ticketNo").GetInt32());
     }
 
     [Theory]
@@ -539,6 +622,21 @@ public sealed class AgentOutputTests
         JsonNode shown = InstanceLookup.NamedCustomFields(values, Fields)!;
 
         Assert.Equal($$"""{"Device":["Laptop","Phone"],"{{Gone}}":"kept","{{Hidden}}":"x"}""", shown.ToJsonString());
+    }
+
+    // A title may be in use already: by a value the settings know no field for, or by the field's own, sent twice.
+    [Theory]
+    [InlineData("""{"aaaaaaaa-0000-0000-0000-000000000000":"a","Notes":"b"}""")]
+    [InlineData("""{"notes":"b","aaaaaaaa-0000-0000-0000-000000000000":"a"}""")]
+    [InlineData("""{"aaaaaaaa-0000-0000-0000-000000000000":"a","AAAAAAAA-0000-0000-0000-000000000000":"b"}""")]
+    public void No_custom_field_value_is_lost_to_a_title(string values)
+    {
+        Instance instance = JsonSerializer.Deserialize<Instance>("""{"id":"i","customFields":[{"id":"aaaaaaaa-0000-0000-0000-000000000000","title":"Notes","type":"text"}]}""")!;
+
+        JsonObject shown = InstanceLookup.NamedCustomFields(JsonDocument.Parse(values).RootElement, instance)!.AsObject();
+
+        Assert.Equal(["a", "b"], shown.Select(p => p.Value!.GetValue<string>()).Order());
+        Assert.Equal(2, shown.Select(p => p.Key).Distinct(StringComparer.OrdinalIgnoreCase).Count());
     }
 
     // An ID or key stays wherever the title or text would be read as something else.

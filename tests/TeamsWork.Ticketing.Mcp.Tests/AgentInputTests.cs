@@ -480,13 +480,15 @@ public sealed class AgentInputTests
         (bool bulkError, string bulk) = await host.CallAsync(
             "preview_bulk_update", $$$"""{"tickets":["{{{Old}}}","{{{Moved}}}"],"set":{"removeTags":["Hardware: Laptop"]}}""");
         (bool error, string text) = await host.CallAsync(
-            "update_ticket", $$"""{"ticket":"{{Old}}","removeTags":[{"text":"Hardware: Laptop","tagCategoryId":"as"}]}""");
+            "update_ticket", $$"""{"ticket":"{{Old}}","removeTags":["Assets: Hardware: Laptop"]}""");
 
         Assert.False(bulkError, bulk);
         JsonElement[] rows = JsonDocument.Parse(bulk).RootElement.GetProperty("items").EnumerateArray().ToArray();
         Assert.Equal([1, 2], rows.Select(r => r.GetProperty("ticketNo").GetInt32()).Order());
         Assert.Equal([1], rows.Where(r => r.TryGetProperty("blocked", out _)).Select(r => r.GetProperty("ticketNo").GetInt32()));
-        Assert.Contains("tagCategoryId", bulk, StringComparison.Ordinal);   // what to write instead, which works:
+        string blocked = rows.Single(r => r.TryGetProperty("blocked", out _)).GetProperty("blocked").ToString();
+        Assert.Contains("'hw: Laptop'", blocked, StringComparison.Ordinal);
+        Assert.Contains("'Assets: Hardware: Laptop'", blocked, StringComparison.Ordinal);   // which works:
         Assert.False(error, text);
         Assert.Equal("", Tags(host.Written()));
     }
@@ -511,11 +513,13 @@ public sealed class AgentInputTests
         Assert.Empty(other);                                   // no tag has that text, so it is a category and a tag
     }
 
-    // What a refusal says to write has to work: where "Hardware: Laptop" is a tag itself, the category goes by its ID.
+    // What a refusal says to write has to work, and to be text, which is all the listed input takes: where "Hardware: Laptop" is
+    // a tag itself, the category goes by its ID, and where that is one too, without the space.
     [Theory]
     [InlineData("Laptop", "'Hardware: Laptop'")]
     [InlineData("Laptop, Hardware: Laptop", "'hw: Laptop'")]
-    [InlineData("Laptop, Hardware: Laptop, hw: Laptop", """{"text":"Laptop","tagCategoryId":"hw"}""")]
+    [InlineData("Laptop, Hardware: Laptop, hw: Laptop", "'Hardware:Laptop'")]
+    [InlineData("Laptop, Hardware: Laptop, hw: Laptop, Hardware:Laptop", "'hw:Laptop'")]
     public void A_tag_in_two_categories_is_refused_with_a_way_to_write_it(string listed, string expected)
     {
         string literals = string.Join(',', listed.Split(", ").Skip(1).Select(t => $$"""{"text":"{{t}}","deleted":true}"""));
@@ -525,7 +529,7 @@ public sealed class AgentInputTests
 
         McpException remove = Assert.Throws<McpException>(() => TagEdits.Apply(current, [], [new TagRef { Text = "Laptop" }], categories));
         McpException add = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(new TagRef { Text = "Laptop" }, 0, categories));
-        TagRef suggested = expected.StartsWith('{') ? JsonSerializer.Deserialize<TagRef>(expected)! : new TagRef { Text = expected.Trim('\'') };
+        var suggested = new TagRef { Text = expected.Trim('\'') };
         (List<TicketTag> left, _) = TagEdits.Apply(current, [], [suggested], categories);
 
         Assert.Contains($"as in {expected}", remove.Message, StringComparison.Ordinal);
@@ -544,6 +548,77 @@ public sealed class AgentInputTests
             $$"""[{"id":"first","text":"{{first}}","tags":[]},{"id":"second","text":"{{second}}","tags":[{"text":"{{tag}}"}]}]""")!;
 
         Assert.Equal(expected, TagEdits.WithCategory(categories[1], tag, categories));
+    }
+
+    // Both read it as the longest category name it starts with, a deleted one's too, whatever order the categories come in.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Adding_and_removing_take_a_text_for_the_same_tag(bool deletedFirst)
+    {
+        TagCategory[] categories = JsonSerializer.Deserialize<TagCategory[]>(
+            """[{"id":"hw","text":"Hardware","tags":[{"text":"Old: Laptop"}]},{"id":"old","text":"Hardware: Old","deleted":true,"tags":[{"text":"Laptop"}]}]""")!;
+        if (deletedFirst)
+        {
+            Array.Reverse(categories);
+        }
+
+        var text = new TagRef { Text = "Hardware: Old: Laptop" };
+        var suggested = new TagRef { Text = "hw: Old: Laptop" };
+        List<TicketTag> current = [new("hw", "Old: Laptop"), new("old", "Laptop")];
+
+        McpException add = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(text, 0, categories));
+        (List<TicketTag> left, _) = TagEdits.Apply(current, [], [text], categories);
+        (List<TicketTag> other, _) = TagEdits.Apply(current, [], [suggested], categories);
+
+        Assert.Contains("deleted", add.Message, StringComparison.Ordinal);
+        Assert.Contains($"'{suggested.Text}'", add.Message, StringComparison.Ordinal);
+        Assert.Equal("hw", Assert.Single(left).TagCategoryId);
+        Assert.Equal("old", Assert.Single(other).TagCategoryId);
+        Assert.Equal(new TicketTag("hw", "Old: Laptop"), InstanceLookup.MatchTag(suggested, 0, categories));
+    }
+
+    // Of two categories the text could name: the active one before the deleted, and the one with that ID before the one so named.
+    [Theory]
+    [InlineData("""{"id":"gone","text":"Hardware","deleted":true,""", """{"id":"now","text":"Hardware",""", "now")]
+    [InlineData("""{"id":"other","text":"Hardware",""", """{"id":"Hardware","text":"Kit",""", "Hardware")]
+    public void Adding_and_removing_choose_the_same_of_two_categories(string first, string second, string expected)
+    {
+        const string Tags = """ "tags":[{"text":"Laptop"}]}""";
+        List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>($"[{first}{Tags},{second}{Tags}]")!;
+        var text = new TagRef { Text = "Hardware: Laptop" };
+
+        (List<TicketTag> left, _) = TagEdits.Apply([.. categories.Select(c => new TicketTag(c.Id!, "Laptop"))], [], [text], categories);
+
+        Assert.Equal(expected, InstanceLookup.MatchTag(text, 0, categories).TagCategoryId);
+        Assert.Equal(categories[0].Id, Assert.Single(left).TagCategoryId);
+    }
+
+    // The limit is the tag's own, so a long one can still be given with its category.
+    [Theory]
+    [InlineData("Network: ", 256, false)]
+    [InlineData("Network: ", 257, true)]
+    [InlineData("", 256, false)]
+    [InlineData("", 257, true)]
+    [InlineData("Nowhere: ", 256, true)]   // no category, so all of it would be the tag
+    public async Task A_long_tag_can_be_given_with_its_category(string category, int length, bool refused)
+    {
+        string tag = new('x', length);
+        await using ToolHost host = await ToolHost.StartAsync(r => r.RequestUri!.AbsolutePath.EndsWith("/tags", StringComparison.Ordinal)
+            ? ToolHost.Ok($$"""{"items":[{"id":"net","text":"Network","tags":[{"text":"{{tag}}"}]}]}""")
+            : null);
+
+        (bool error, string text) = await host.CallAsync("create_ticket", $$"""{"title":"x","tags":["{{category}}{{tag}}"]}""");
+
+        Assert.Equal(refused, error);
+        if (refused)
+        {
+            Assert.Contains("256", text, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Equal($"net/{tag}", Tags(host.Written()));
+        }
     }
 
     // A category the help desk no longer has can't be named at all, so no such text is offered.
