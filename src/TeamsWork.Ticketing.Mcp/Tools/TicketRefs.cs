@@ -78,7 +78,7 @@ internal sealed partial class TicketRefs
             { Conclusive: true } => throw new McpException($"There is no ticket number {number}. Check the number, or search with list_tickets."),
             _ when _budget is not null => throw new McpException(
                 $"Ticket number {number} wasn't found before the lookups for this batch used up what they may read together " +
-                $"({_options.MaxScanTickets} tickets), so it may still exist. Name fewer tickets at a time, or select them with a filter."),
+                $"({_options.MaxScanTickets} tickets), so it may still exist. Name fewer tickets at a time, or find it with list_tickets first: a ticket listed is remembered by its number."),
             _ => throw new McpException(
                 $"Ticket number {number} wasn't found among the {_options.MaxScanTickets} tickets a lookup may read " +
                 "(Ticketing:MaxScanTickets), so it may still exist. Find it with list_tickets (search or filters): a ticket listed " +

@@ -1,0 +1,289 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using ModelContextProtocol.Protocol;
+using TeamsWork.Ticketing.Mcp.Observability;
+using TeamsWork.Ticketing.Mcp.Ticketing.Models;
+using TeamsWork.Ticketing.Mcp.Tools;
+
+namespace TeamsWork.Ticketing.Mcp.Tests;
+
+/// <summary>What agents get back: several briefs in one call, results without what no tool takes, custom fields by title, and how use is measured.</summary>
+public sealed class AgentOutputTests
+{
+    private static string Id(int n) => $"66666666-6666-6666-6666-{n:D12}";
+
+    private static int NumberIn(HttpRequestMessage request) =>
+        int.Parse(request.RequestUri!.AbsolutePath.Split("/tickets/")[1].Split('/')[0][^12..], System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>A help desk with tickets 1 to 9, whose other numbers don't exist.</summary>
+    private static HttpResponseMessage? Desk(HttpRequestMessage request)
+    {
+        string path = request.RequestUri!.AbsolutePath;
+        if (path.EndsWith("/tickets", StringComparison.Ordinal))
+        {
+            // Newest first, a page at a time, as a number lookup reads them.
+            Dictionary<string, string> query = TestFactory.Query(request.RequestUri);
+            int Given(string name, int otherwise) => query.TryGetValue(name, out string? value) ? int.Parse(value, System.Globalization.CultureInfo.InvariantCulture) : otherwise;
+            IEnumerable<string> rows = Enumerable.Range(1, 9).Reverse().Where(n => !query.ContainsKey("search") || Given("search", 0) == n)
+                .Skip(Given("offset", 0)).Take(Given("limit", 10)).Select(n => $$"""{"id":"{{Id(n)}}","ticketNo":{{n}},"title":"T{{n}}","status":"Open"}""");
+            return ToolHost.Ok($$"""{"items":[{{string.Join(',', rows)}}],"itemCount":9}""");
+        }
+
+        if (!path.Contains("/tickets/", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        int number = NumberIn(request);
+        return number > 9 ? FakeHttpHandler.Json(HttpStatusCode.NotFound, "{}")
+            : path.EndsWith("/activities", StringComparison.Ordinal)
+                ? ToolHost.Ok($$"""{"items":[{{string.Join(',', Enumerable.Range(1, 6).Select(n => $$$"""{"id":"a{{{n}}}","action":"commented","comment":"Reply {{{n}}}\nFrom: Pat <pat@example.test>\nSent: Monday, January 5, 2026 9:00 AM\nTo: Help\nSubject: x\n\nolder","createdOn":"2026-01-0{{{n}}}T00:00:00Z","user":{"id":"p","name":"Pat","email":"pat@example.test"}}"""))}}]}""")
+            : path.EndsWith("/attachments", StringComparison.Ordinal) ? ToolHost.Ok("""{"items":[{"id":"file-1","filename":"log.txt"}]}""")
+            : ToolHost.Ok($$$"""{"item":{"id":"{{{Id(number)}}}","ticketNo":{{{number}}},"title":"T{{{number}}}","status":"Open","expectedDate":""}}""");
+    }
+
+    // ---- get_ticket_brief for several tickets -----------------------------------------------------------------------
+
+    [Fact]
+    public async Task Several_tickets_are_read_in_one_call()
+    {
+        await using ToolHost host = await ToolHost.StartAsync(Desk);
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", """{"tickets":[2,"#1","3"]}""");
+
+        Assert.False(error, text);
+        JsonElement result = JsonDocument.Parse(text).RootElement;
+        JsonElement[] items = result.GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal([2, 1, 3], items.Select(i => i.GetProperty("ticketNo").GetInt32()));   // in the order asked for
+        Assert.All(items, i => Assert.Equal(3, i.GetProperty("activities").GetArrayLength()));
+        Assert.False(result.TryGetProperty("errors", out _));
+        Assert.False(result.TryGetProperty("notReached", out _));
+
+        // What is true of each is said once, and the settings are read once.
+        Assert.All(items, i => Assert.DoesNotContain("Older activity", i.GetRawText(), StringComparison.Ordinal));
+        Assert.Contains("Older activity", result.GetProperty("hint").GetString(), StringComparison.Ordinal);
+        Assert.Single(host.Requests, r => r.Path.EndsWith("/instance", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_single_ticket_keeps_its_own_shape()
+    {
+        await using ToolHost host = await ToolHost.StartAsync(Desk);
+
+        (_, string one) = await host.CallAsync("get_ticket_brief", """{"ticket":"1"}""");
+        (_, string listed) = await host.CallAsync("get_ticket_brief", """{"tickets":["1"]}""");
+
+        JsonElement brief = JsonDocument.Parse(one).RootElement;
+        Assert.Equal(1, brief.GetProperty("ticketNo").GetInt32());
+        Assert.Equal(5, brief.GetProperty("activities").GetArrayLength());
+        Assert.Contains("Older activity", brief.GetProperty("hint").GetString(), StringComparison.Ordinal);
+        Assert.Equal(5, JsonDocument.Parse(listed).RootElement.GetProperty("items")[0].GetProperty("activities").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task A_ticket_that_cannot_be_read_does_not_cost_the_others()
+    {
+        await using ToolHost host = await ToolHost.StartAsync(Desk);
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", $$"""{"tickets":["1","404","{{Id(77)}}","nonsense","1"]}""");
+
+        Assert.False(error, text);
+        JsonElement result = JsonDocument.Parse(text).RootElement;
+        Assert.Equal(1, Assert.Single(result.GetProperty("items").EnumerateArray()).GetProperty("ticketNo").GetInt32());   // named twice, read once
+        JsonElement[] errors = result.GetProperty("errors").EnumerateArray().ToArray();
+        Assert.Equal(["404", Id(77), "nonsense"], errors.Select(e => e.GetProperty("ticket").GetString()));
+        Assert.Contains("no ticket number 404", errors[0].GetProperty("error").GetString(), StringComparison.Ordinal);
+        Assert.Contains("must be a ticket number", errors[2].GetProperty("error").GetString(), StringComparison.Ordinal);
+        Assert.False(result.TryGetProperty("notReached", out _));
+    }
+
+    [Fact]
+    public async Task Tickets_the_quota_did_not_reach_are_listed()
+    {
+        // The listing that finds the numbers, then the settings and two tickets of three requests, leave none for the rest.
+        await using ToolHost host = await ToolHost.StartAsync(Desk, new() { ["Ticketing:MaxUpstreamRequestsPerCallerPerMinute"] = "8" });
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", $$"""{"tickets":["{{Id(1)}}","{{Id(2)}}","{{Id(3)}}","{{Id(4)}}","{{Id(5)}}"]}""");
+
+        Assert.False(error, text);
+        JsonElement result = JsonDocument.Parse(text).RootElement;
+        int read = result.GetProperty("items").GetArrayLength();
+        List<string?> notReached = result.GetProperty("notReached").EnumerateArray().Select(n => n.GetString()).ToList();
+        Assert.InRange(read, 1, 2);
+        Assert.Equal(5, read + notReached.Count);
+        Assert.Contains(Id(5), notReached);
+        Assert.False(result.TryGetProperty("errors", out _), text);
+        Assert.Contains("after a minute", result.GetProperty("hint").GetString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("""{"tickets":["404","405"]}""", "no ticket number 405", "refused the call")]
+    [InlineData("""{"ticket":"1","tickets":["2"]}""", "not both", "refused the call")]
+    [InlineData("""{"tickets":["1","2","3","4","5","6"]}""", "'tickets'", "refused the call")]
+    [InlineData("""{"tickets":[]}""", "needs 'ticket'", "a required argument is missing")]
+    [InlineData("""{"tickets":["66666666-6666-6666-6666-000000000077"]}""", "", "the Ticketing API found nothing there")]
+    public async Task Briefs_that_all_fail_are_a_failed_call(string arguments, string expected, string logged)
+    {
+        await using ToolHost host = await ToolHost.StartAsync(Desk);
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", arguments);
+
+        Assert.True(error, text);
+        Assert.Contains(expected, text, StringComparison.Ordinal);
+        Assert.Contains(logged, Assert.Single(host.Log.Entries, e => e.Category == ExpectedToolErrors.LogCategory).Message, StringComparison.Ordinal);
+    }
+
+    // ---- Results without what no tool takes -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Results_leave_out_ids_no_tool_takes_and_say_a_cut_reply_once()
+    {
+        await using ToolHost host = await ToolHost.StartAsync(Desk);
+
+        (_, string activities) = await host.CallAsync("list_ticket_activities", """{"ticket":"1"}""");
+        (_, string whole) = await host.CallAsync("list_ticket_activities", """{"ticket":"1","maxChars":20000}""");
+        (_, string brief) = await host.CallAsync("get_ticket_brief", """{"ticket":"1"}""");
+        (_, string attachments) = await host.CallAsync("list_ticket_attachments", """{"ticket":"1"}""");
+
+        JsonElement first = JsonDocument.Parse(activities).RootElement.GetProperty("items")[0];
+        Assert.Equal("Reply 1 [quoted reply cut]", first.GetProperty("text").GetString());
+        Assert.False(first.TryGetProperty("id", out _));
+        Assert.Contains("maxChars=20000", JsonDocument.Parse(activities).RootElement.GetProperty("hint").GetString(), StringComparison.Ordinal);
+        Assert.Single(activities.Split("maxChars=20000")[1..]);
+        Assert.Contains("maxChars=20000", JsonDocument.Parse(brief).RootElement.GetProperty("hint").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("maxChars=20000", whole, StringComparison.Ordinal);
+        Assert.Contains("older", whole, StringComparison.Ordinal);
+        Assert.DoesNotContain("expectedDate", brief, StringComparison.Ordinal);
+        Assert.DoesNotContain("file-1", attachments + brief, StringComparison.Ordinal);
+        Assert.Contains("log.txt", attachments, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_row_shows_tags_by_text_and_a_single_ticket_with_their_categories()
+    {
+        var ticket = JsonSerializer.Deserialize<Ticket>(
+            """{"id":"t","tags":[{"tagCategoryId":"net","text":"Wifi"},{"tagCategoryId":"net","text":"VPN"},{"tagCategoryId":"acc","text":"vpn"}]}""")!;
+
+        Assert.Equal(
+            """["Wifi",{"text":"VPN","tagCategoryId":"net"},{"text":"vpn","tagCategoryId":"acc"}]""", TicketViews.Row(ticket)["tags"]!.ToJsonString());
+        Assert.Equal("net", (string?)TicketViews.Detail(ticket, includeHtml: false)["tags"]![0]!["tagCategoryId"]);
+    }
+
+    // ---- Custom fields by title -------------------------------------------------------------------------------------
+
+    private const string Device = "11111111-1111-1111-1111-111111111111";
+    private const string Room = "22222222-2222-2222-2222-222222222222";
+    private const string RoomToo = "33333333-3333-3333-3333-333333333333";
+    private const string Gone = "44444444-4444-4444-4444-444444444444";
+    private const string Hidden = "55555555-5555-5555-5555-555555555555";
+
+    private static Instance Fields => JsonSerializer.Deserialize<Instance>(
+        $$"""
+        {"id":"i","customFields":[
+          {"id":"{{Device}}","title":"Device","type":"list","isMultiple":true,"options":[{"key":"o1","text":"Laptop"},{"key":"o2","text":"o1"},{"key":"o3","text":"Phone"},{"key":"o4","text":"phone"},{"key":"o5"}]},
+          {"id":"{{Room}}","title":"Room","type":"text"},
+          {"id":"{{RoomToo}}","title":"room","type":"text"},
+          {"id":"{{Hidden}}","title":"Device","type":"text","status":"hidden"}]}
+        """)!;
+
+    [Fact]
+    public void Custom_fields_are_shown_by_title_and_options_by_text()
+    {
+        JsonElement values = JsonDocument.Parse(
+            $$"""{"{{Device.ToUpperInvariant()}}":["o1","o3"],"{{Gone}}":"kept","{{Hidden}}":"x"}""").RootElement;
+
+        JsonNode shown = InstanceLookup.NamedCustomFields(values, Fields)!;
+
+        Assert.Equal($$"""{"Device":["Laptop","Phone"],"{{Gone}}":"kept","{{Hidden}}":"x"}""", shown.ToJsonString());
+    }
+
+    // An ID or key stays wherever the title or text would be read as something else.
+    [Fact]
+    public void What_is_shown_can_be_passed_back_and_means_the_same()
+    {
+        var values = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
+            $$"""{"{{Device}}":["o1","o2","o3","o4","o5"],"{{Room}}":"4.01","{{RoomToo}}":"4.02"}""")!;
+
+        JsonNode shown = InstanceLookup.NamedCustomFields(JsonSerializer.SerializeToElement(values), Fields)!;
+        JsonElement written = InstanceLookup.CheckCustomFields(shown.Deserialize<Dictionary<string, JsonElement>>()!, Fields);
+
+        Assert.Equal("""["Laptop","o2","Phone","o4","o5"]""", shown["Device"]!.ToJsonString());
+        Assert.NotNull(shown[Room]);
+        Assert.NotNull(shown[RoomToo]);
+        Assert.Equal(JsonSerializer.Serialize(values), written.GetRawText());
+    }
+
+    [Fact]
+    public async Task Both_tools_that_return_custom_fields_name_them()
+    {
+        string instance = JsonSerializer.Serialize(new { item = Fields });
+        await using ToolHost host = await ToolHost.StartAsync(r =>
+            r.RequestUri!.AbsolutePath.EndsWith("/instance", StringComparison.Ordinal) ? ToolHost.Ok(instance)
+            : r.RequestUri.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal) ? ToolHost.Ok($$$"""{"items":[{"id":"{{{Id(1)}}}","ticketNo":1,"status":"Open","customFields":{"{{{Device}}}":["o1"]}}],"itemCount":1}""")
+            : r.RequestUri.AbsolutePath.EndsWith(Id(1), StringComparison.Ordinal) ? ToolHost.Ok($$$$"""{"item":{"id":"{{{{Id(1)}}}}","ticketNo":1,"status":"Open","customFields":{"{{{{Device}}}}":["o1"]}}}""")
+            : null);
+
+        // The details alone promise one request, so before the settings have been read the ID is all there is.
+        (_, string cold) = await host.CallAsync("get_ticket_brief", $$"""{"ticket":"{{Id(1)}}","activities":0}""");
+        (_, string list) = await host.CallAsync("list_tickets", """{"select":"customFields"}""");
+        (_, string brief) = await host.CallAsync("get_ticket_brief", $$"""{"ticket":"{{Id(1)}}"}""");
+        (_, string warm) = await host.CallAsync("get_ticket_brief", $$"""{"ticket":"{{Id(1)}}","activities":0}""");
+
+        Assert.Contains("\"customFields\":{\"Device\":[\"Laptop\"]}", list, StringComparison.Ordinal);
+        Assert.Contains("\"customFields\":{\"Device\":[\"Laptop\"]}", brief, StringComparison.Ordinal);
+        Assert.Contains("\"customFields\":{\"Device\":[\"Laptop\"]}", warm, StringComparison.Ordinal);
+        Assert.Contains("\"customFields\":", cold, StringComparison.Ordinal);
+    }
+
+    // ---- How use is measured ----------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Tool_use_is_counted_by_names_this_server_defines()
+    {
+        var seen = new ConcurrentQueue<(string Instrument, long Value, string Tags)>();
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, l) =>
+            {
+                if (instrument.Meter.Name == ServiceMetrics.MeterName && instrument.Name.StartsWith("ticketing.mcp.tool.", StringComparison.Ordinal))
+                {
+                    l.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+            seen.Enqueue((instrument.Name, value, string.Join(' ', tags.ToArray().Select(t => $"{t.Key}={t.Value}")))));
+        listener.Start();
+
+        // Other tests' calls are measured in the same process, so only a tool made up for this one is looked at.
+        const string Tool = "measured_tool";
+        Tool tool = new() { Name = Tool, InputSchema = JsonDocument.Parse("""{"type":"object","properties":{"ticket":{"type":"string"},"limit":{"type":"integer"}}}""").RootElement };
+        var arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>("""{"ticket":"secret-value","secretName":1,"secretToo":2,"limit":null}""")!;
+        List<string> names = ToolUsage.ArgumentNames(tool, arguments);
+        ServiceMetrics.RecordToolCall(Tool, succeeded: true, names, 1234);
+        ServiceMetrics.RecordToolCall(Tool, succeeded: false, [], null);
+
+        await using ToolHost host = await ToolHost.StartAsync(Desk);
+        (_, string whoami) = await host.CallAsync("whoami", "{}");
+        await host.CallAsync("whoami", """{"user":"secret-value"}""");
+
+        Assert.Equal(["ticket", ToolUsage.Other], names);
+        Assert.Equal(
+            [
+                ("ticketing.mcp.tool.calls", 1, $"mcp.tool={Tool} outcome=ok"),
+                ("ticketing.mcp.tool.arguments", 1, $"mcp.tool={Tool} mcp.argument=ticket"),
+                ("ticketing.mcp.tool.arguments", 1, $"mcp.tool={Tool} mcp.argument=_other"),
+                ("ticketing.mcp.tool.result.size", 1234, $"mcp.tool={Tool} outcome=ok"),
+                ("ticketing.mcp.tool.calls", 1, $"mcp.tool={Tool} outcome=error"),
+            ],
+            seen.Where(s => s.Tags.Contains(Tool, StringComparison.Ordinal)));
+        Assert.Contains(("ticketing.mcp.tool.result.size", (long)System.Text.Encoding.UTF8.GetByteCount(whoami), "mcp.tool=whoami outcome=ok"), seen);
+        Assert.Contains(("ticketing.mcp.tool.arguments", 1, "mcp.tool=whoami mcp.argument=_other"), seen);
+        Assert.DoesNotContain(seen, s => s.Tags.Contains("secret", StringComparison.Ordinal));
+        Assert.Empty(ToolUsage.ArgumentNames(null, null));
+        Assert.Equal([ToolUsage.Other], ToolUsage.ArgumentNames(null, arguments));
+    }
+}

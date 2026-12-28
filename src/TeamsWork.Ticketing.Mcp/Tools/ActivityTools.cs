@@ -47,8 +47,12 @@ public sealed class ActivityTools
 
             ListResponse<Activity> r = await _client.ListActivitiesAsync(id, includeHtml, pageSize, token, cancellationToken);
             List<JsonObject> items = (r.Items ?? []).Select(a => TicketViews.Activity(a, includeHtml, chars)).ToList();
-            string? hint = r.ContinuationToken is null ? null : "Older activities exist: call again with this continuationToken.";
-            return new PageResult<JsonObject>(items, items.Count, null, r.ContinuationToken, hint);
+            string hint = string.Join(" ", new[]
+            {
+                r.ContinuationToken is null ? null : "Older activities exist: call again with this continuationToken.",
+                TicketViews.QuoteCutHint(items),
+            }.OfType<string>());
+            return new PageResult<JsonObject>(items, items.Count, null, r.ContinuationToken, hint.Length > 0 ? hint : null);
         });
     }
 

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using ModelContextProtocol;
 using TeamsWork.Ticketing.Mcp.Ticketing;
@@ -645,6 +646,66 @@ internal sealed partial class InstanceLookup
         return new UserRef(Text("id"), Text("name"), Text("email"));
     }
 
+    /// <summary>The key of the option <paramref name="chosen"/> names, by key or by text, or null when none does.</summary>
+    private static string? OptionKey(List<(string Key, string? Text)> options, string chosen) =>
+        options.FirstOrDefault(o => string.Equals(o.Key, chosen, StringComparison.Ordinal)).Key
+        ?? options.FirstOrDefault(o => Same(o.Key, chosen) || Same(o.Text, chosen)).Key;
+
+    /// <summary>
+    /// A ticket's custom field values as the tools take them, for showing: each field by its title, and a list's options
+    /// by their texts, where the API gives IDs and keys that mean nothing to an agent. An ID or key stays where the title
+    /// or text wouldn't lead back to it (two fields share the title, or it isn't in the settings), so what is shown can
+    /// always be passed to a tool as it is.
+    /// </summary>
+    internal static JsonNode? NamedCustomFields(JsonElement values, Instance? instance)
+    {
+        if (instance is null || values.ValueKind != JsonValueKind.Object)
+        {
+            return JsonNode.Parse(values.GetRawText());
+        }
+
+        List<FieldDefinition> fields = CustomFieldsOf(instance);
+        var named = new JsonObject();
+        foreach (JsonProperty value in values.EnumerateObject())
+        {
+            FieldDefinition? field = fields.Find(f => string.Equals(f.Field.Id, value.Name, StringComparison.OrdinalIgnoreCase));
+            named[TitleOf(field, fields) ?? value.Name] = field is { Conflicting: false } && TypeKey(field.Field) == "list"
+                ? OptionTexts(OptionsOf(field.Field), value.Value)
+                : JsonNode.Parse(value.Value.GetRawText());
+        }
+
+        return named;
+    }
+
+    private static string? TitleOf(FieldDefinition? field, List<FieldDefinition> fields)
+    {
+        if (Blank(field?.Field.Title) is not string title || fields.Exists(f => string.Equals(f.Field.Id, title, StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
+
+        try
+        {
+            return SingleByTitle(fields, title) == field ? title : null;
+        }
+        catch (McpException)
+        {
+            return null;   // the title of more than one field
+        }
+    }
+
+    private static JsonNode? OptionTexts(List<(string Key, string? Text)> options, JsonElement value)
+    {
+        JsonNode? Text(JsonElement chosen) =>
+            chosen.ValueKind == JsonValueKind.String &&
+            Blank(options.FirstOrDefault(o => string.Equals(o.Key, chosen.GetString(), StringComparison.Ordinal)).Text) is string text &&
+            OptionKey(options, text) == chosen.GetString()
+                ? JsonValue.Create(text)
+                : JsonNode.Parse(chosen.GetRawText());
+
+        return value.ValueKind == JsonValueKind.Array ? new JsonArray(value.EnumerateArray().Select(Text).ToArray()) : Text(value);
+    }
+
     private static JsonElement CheckListValue(CustomField field, JsonElement value, string label)
     {
         if (value.ValueKind != JsonValueKind.Array || value.EnumerateArray().Any(v => v.ValueKind != JsonValueKind.String))
@@ -664,13 +725,7 @@ internal sealed partial class InstanceLookup
         foreach (JsonElement item in value.EnumerateArray())
         {
             string chosen = item.GetString()!;
-            (string Key, string? Text) option = options.FirstOrDefault(o => string.Equals(o.Key, chosen, StringComparison.Ordinal));
-            if (option.Key is null)
-            {
-                option = options.FirstOrDefault(o => Same(o.Key, chosen) || Same(o.Text, chosen));
-            }
-
-            string key = option.Key ?? throw Miss(
+            string key = OptionKey(options, chosen) ?? throw Miss(
                 $"{label} has no option '{chosen}'. Options: {string.Join(", ", options.Select(o => o.Text is null ? o.Key : $"{o.Key} ({o.Text})"))}.");
             // An option chosen twice (by key and by its text, say) is sent once, so the list is never longer than the
             // field's own options, however long the array given.

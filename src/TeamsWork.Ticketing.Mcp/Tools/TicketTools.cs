@@ -120,7 +120,11 @@ public sealed class TicketTools
                 r.ContinuationToken is null ? null : "More results are available: call again with the same filters and this continuationToken.",
             }.OfType<string>());
             JsonElement? workflows = await WorkflowStatus.WorkflowsForLabelsAsync(items, _cache, _client, timezoneOffset, cancellationToken);
-            List<JsonObject> rows = items.Select(t => TicketViews.Row(t, content: extra is not null, workflows)).ToList();
+            // Custom fields come by ID; the settings (cached) have their titles.
+            Instance? instance = items.Any(t => t.CustomFields is { ValueKind: JsonValueKind.Object })
+                ? await WorkflowStatus.InstanceAsync(_cache, _client, timezoneOffset, cancellationToken)
+                : null;
+            List<JsonObject> rows = items.Select(t => TicketViews.Row(t, content: extra is not null, workflows, instance: instance)).ToList();
             return new PageResult<JsonObject>(rows, rows.Count, r.ItemCount, r.ContinuationToken, hint.Length > 0 ? hint : null);
         });
     }

@@ -472,6 +472,7 @@ static void AddTools(IMcpServerBuilder mcp) =>
         // told which, rather than failing to bind with a generic error. A failure written for the agent is answered as
         // one, not logged as an unhandled exception.
         .WithRequestFilters(filters => filters
+            .AddCallToolFilter(ToolUsage.Filter)
             .AddCallToolFilter(ExpectedToolErrors.Filter)
             .AddCallToolFilter(TicketArguments.Filter)
             .AddCallToolFilter(RequiredArguments.Filter)

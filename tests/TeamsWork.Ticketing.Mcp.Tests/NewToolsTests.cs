@@ -678,7 +678,7 @@ public sealed class NewToolsTests
             new LookupTools(_client, _cache, _options).GetTicketBrief(number, activities: 0, cancellationToken: cancellationToken);
 
         public Task<string> GetTicketBrief(string ticket, int? activities = null, CancellationToken cancellationToken = default) =>
-            new LookupTools(_client, _cache, _options).GetTicketBrief(ticket, activities, cancellationToken: cancellationToken);
+            new LookupTools(_client, _cache, _options).GetTicketBrief(ticket, activities: activities, cancellationToken: cancellationToken);
 
         public Task<string> FindSimilarTickets(string title, CancellationToken cancellationToken = default) =>
             new LookupTools(_client, _cache, _options).FindSimilarTickets(title, cancellationToken: cancellationToken);
