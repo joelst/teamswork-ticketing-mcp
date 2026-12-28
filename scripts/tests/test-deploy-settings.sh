@@ -69,7 +69,7 @@ for bad in mcp.contoso.com contoso.com:443 https:// https:///mcp ftp://contoso.c
 done
 
 for good in America/Chicago Europe/Berlin America/Argentina/Buenos_Aires UTC Etc/GMT+5; do passes "TAAS_DEFAULT_TIME_ZONE_ID=$good"; done
-# US/Central is a name from before the region and city ones, which the server's image doesn't have.
+# The server knows US/Central, an older name, but the machine that runs the workflow may not, so it is refused everywhere alike.
 for bad in 'Central Standard Time' America/Chicgo America CST US/Central ../zoneinfo/UTC; do
   refuses TAAS_DEFAULT_TIME_ZONE_ID "TAAS_DEFAULT_TIME_ZONE_ID=$bad"
 done

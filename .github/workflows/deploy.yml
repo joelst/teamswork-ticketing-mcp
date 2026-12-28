@@ -245,11 +245,12 @@ jobs:
           if ! [[ "$TAAS_PUBLIC_BASE_URL" =~ ^($url)?$ ]]; then
             echo "::error::TAAS_PUBLIC_BASE_URL must be a whole address, such as https://mcp.contoso.com."; bad=1
           fi
-          # By region and city: the server's image has no zones by their older names, such as US/Central.
+          # By region and city only: the server knows older names such as US/Central too, but this machine may not have them
+          # to check against.
           zone='UTC|(Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Etc|Europe|Indian|Pacific)/[A-Za-z0-9_+/-]+'
           if ! [[ "$TAAS_DEFAULT_TIME_ZONE_ID" =~ ^($zone)?$ ]] ||
              { [ -n "$TAAS_DEFAULT_TIME_ZONE_ID" ] && [ ! -f "/usr/share/zoneinfo/$TAAS_DEFAULT_TIME_ZONE_ID" ]; }; then
-            echo "::error::TAAS_DEFAULT_TIME_ZONE_ID must be a time zone such as America/Chicago."; bad=1
+            echo "::error::TAAS_DEFAULT_TIME_ZONE_ID must be a time zone by region and city, such as America/Chicago."; bad=1
           fi
           id=$TAAS_SERVICE_ACCOUNT_ID email=$TAAS_SERVICE_ACCOUNT_EMAIL
           if [ -n "$id$TAAS_SERVICE_ACCOUNT_NAME$email" ]; then
