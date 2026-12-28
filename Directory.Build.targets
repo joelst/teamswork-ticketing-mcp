@@ -1,0 +1,10 @@
+<Project>
+  <!-- The SDK adds Microsoft.NET.ILLink.Tasks to the restore by itself (see EnableSingleFileAnalyzer in the server's
+       project), at the version that SDK shipped with. packages.lock.json records it, so every monthly SDK release would
+       fail the locked restore on CI (NU1004) with nothing in the repository changed. Pinning it here keeps the lock file
+       the same whichever .NET 10 SDK restores. It is a build-time tool: the runtime in what ships still follows the SDK.
+       To move it, change the version, run "dotnet restore", and commit the lock files. -->
+  <ItemGroup>
+    <KnownILLinkPack Update="Microsoft.NET.ILLink.Tasks" ILLinkPackVersion="10.0.16" />
+  </ItemGroup>
+</Project>

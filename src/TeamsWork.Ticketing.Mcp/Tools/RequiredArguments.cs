@@ -17,6 +17,7 @@ internal static class RequiredArguments
         {
             if (request.MatchedPrimitive is McpServerTool tool && Missing(tool.ProtocolTool, request.Params?.Arguments) is { } message)
             {
+                ExpectedToolErrors.LogRefusal(ExpectedToolErrors.Logger(request.Services), tool.ProtocolTool.Name, "a required argument is missing");
                 return ValueTask.FromResult(new CallToolResult
                 {
                     IsError = true,

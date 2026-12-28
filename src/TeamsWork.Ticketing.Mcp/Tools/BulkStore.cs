@@ -67,14 +67,17 @@ public sealed class BulkStore
             Sweep();
             if (!Evict(_batches.Where(b => b.Value.Owner == batch.Owner).ToList(), _maxPerOwner, resume))
             {
-                throw new McpException(
+                throw ExpectedToolErrors.Refusal(
+                    "the caller has as many bulk updates as one person may",
                     $"You have {_maxPerOwner} bulk updates being applied or finished in the last {Lifetime.TotalMinutes:0} minutes, " +
                     "and their results are kept for that long. Try again once one has finished or lapsed.");
             }
 
             if (_batches.Count >= _max)
             {
-                throw new McpException("The server is holding as many bulk updates as it can right now. Try again in a few minutes.");
+                throw ExpectedToolErrors.Refusal(
+                    "this server is holding as many bulk updates as it can",
+                    "The server is holding as many bulk updates as it can right now. Try again in a few minutes.");
             }
 
             string token = NewToken();

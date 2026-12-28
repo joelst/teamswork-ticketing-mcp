@@ -21,7 +21,7 @@ public sealed class TicketingClient
 {
     private const int MaxAttempts = 3;
 
-    /// <summary>The longest a Retry-After is honoured for between attempts.</summary>
+    /// <summary>The longest wait between attempts. An API that asks for more isn't asked again: the call fails, and says to retry later.</summary>
     private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(10);
 
     internal static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -95,33 +95,35 @@ public sealed class TicketingClient
     public async Task<Ticket> GetTicketAsync(Guid ticketId, bool includeHtml, int? timezoneOffset, CancellationToken cancellationToken)
     {
         var query = new List<KeyValuePair<string, string?>> { new("include", includeHtml ? "description_HTML" : null) };
-        ItemResponse<Ticket> r = await SendAsync<ItemResponse<Ticket>>(HttpMethod.Get, $"tickets/{ticketId:D}", query, null, null, CallerOffset(timezoneOffset), cancellationToken);
-        return r.Item ?? throw new TicketingApiException(HttpStatusCode.NotFound, "The Ticketing API returned no ticket for that ID.");
+        return await SendItemAsync<Ticket>(
+            HttpMethod.Get, $"tickets/{ticketId:D}", query, null, CallerOffset(timezoneOffset),
+            "The Ticketing API returned no ticket for that ID.", cancellationToken, missing: HttpStatusCode.NotFound);
     }
 
     public async Task<Ticket> CreateTicketAsync(TicketWrite ticket, TicketUser actor, bool includeHtml, int? timezoneOffset, CancellationToken cancellationToken)
     {
         var query = new List<KeyValuePair<string, string?>> { new("include", includeHtml ? "description_HTML" : null) };
-        ItemResponse<Ticket> r = await SendAsync<ItemResponse<Ticket>>(HttpMethod.Post, "tickets", query, new InsertTicketRequest(ticket, actor), null, CallerOffset(timezoneOffset), cancellationToken);
-        return r.Item ?? throw TicketingApiException.Unknown(
-            HttpStatusCode.OK,
+        return await SendItemAsync<Ticket>(
+            HttpMethod.Post, "tickets", query, new InsertTicketRequest(ticket, actor), CallerOffset(timezoneOffset),
             "The Ticketing API reported success but returned no ticket. This is known to happen when 'expectedDate' is not " +
-            "a plain YYYY-MM-DD date while custom fields are also supplied.");
+            "a plain YYYY-MM-DD date while custom fields are also supplied.", cancellationToken);
     }
 
     public async Task<Ticket> UpdateTicketAsync(Guid ticketId, TicketWrite ticket, TicketUser actor, bool includeHtml, int? timezoneOffset, CancellationToken cancellationToken)
     {
         var query = new List<KeyValuePair<string, string?>> { new("include", includeHtml ? "description_HTML" : null) };
-        ItemResponse<Ticket> r = await SendAsync<ItemResponse<Ticket>>(HttpMethod.Put, $"tickets/{ticketId:D}", query, new UpdateTicketRequest(ticket, actor), null, CallerOffset(timezoneOffset), cancellationToken);
-        return r.Item ?? throw new TicketingApiException("The Ticketing API reported success but returned no ticket.");
+        return await SendItemAsync<Ticket>(
+            HttpMethod.Put, $"tickets/{ticketId:D}", query, new UpdateTicketRequest(ticket, actor), CallerOffset(timezoneOffset),
+            "The Ticketing API reported success but returned no ticket.", cancellationToken);
     }
 
     public async Task<Ticket> UpdateTicketStatusAsync(Guid ticketId, string status, string? resolution, string? comment, TicketUser actor, int? timezoneOffset, CancellationToken cancellationToken)
     {
         var body = new UpdateTicketStatusRequest(status, resolution, comment, actor);
         // Moving to the same state twice is harmless, but a status change with a note records the note each time.
-        ItemResponse<Ticket> r = await SendAsync<ItemResponse<Ticket>>(HttpMethod.Put, $"tickets/{ticketId:D}/status", [], body, null, CallerOffset(timezoneOffset), cancellationToken, idempotent: comment is null);
-        return r.Item ?? throw new TicketingApiException("The Ticketing API reported success but returned no ticket.");
+        return await SendItemAsync<Ticket>(
+            HttpMethod.Put, $"tickets/{ticketId:D}/status", [], body, CallerOffset(timezoneOffset),
+            "The Ticketing API reported success but returned no ticket.", cancellationToken, idempotent: comment is null);
     }
 
     // ---- Activities -------------------------------------------------------------------------------------------
@@ -140,8 +142,9 @@ public sealed class TicketingClient
     {
         var query = new List<KeyValuePair<string, string?>> { new("include", includeHtml ? "comment_HTML" : null) };
         var body = new InsertCommentRequest(comment, commentHtml, isPrivate, actor);
-        ItemResponse<CommentActivity> r = await SendAsync<ItemResponse<CommentActivity>>(HttpMethod.Post, $"tickets/{ticketId:D}/activities", query, body, null, timezone: null, cancellationToken);
-        return r.Item ?? throw TicketingApiException.Unknown(HttpStatusCode.OK, "The Ticketing API reported success but returned no comment.");
+        return await SendItemAsync<CommentActivity>(
+            HttpMethod.Post, $"tickets/{ticketId:D}/activities", query, body, timezone: null,
+            "The Ticketing API reported success but returned no comment.", cancellationToken);
     }
 
     // ---- Attachments ------------------------------------------------------------------------------------------
@@ -162,8 +165,9 @@ public sealed class TicketingClient
     {
         var query = new List<KeyValuePair<string, string?>> { new("include", includeHtml ? "comment_HTML" : null) };
         var body = new InsertAttachmentLinkRequest(comment, commentHtml, links, isPrivate, actor);
-        ItemResponse<CommentActivity> r = await SendAsync<ItemResponse<CommentActivity>>(HttpMethod.Post, $"tickets/{ticketId:D}/attachments", query, body, null, CallerOffset(timezoneOffset), cancellationToken);
-        return r.Item ?? throw TicketingApiException.Unknown(HttpStatusCode.OK, "The Ticketing API reported success but returned no attachment activity.");
+        return await SendItemAsync<CommentActivity>(
+            HttpMethod.Post, $"tickets/{ticketId:D}/attachments", query, body, CallerOffset(timezoneOffset),
+            "The Ticketing API reported success but returned no attachment activity.", cancellationToken);
     }
 
     /// <summary>Uploads files to a ticket with <c>multipart/form-data</c>, recorded as one attachment activity.</summary>
@@ -207,8 +211,9 @@ public sealed class TicketingClient
             return form;
         });
 
-        ItemResponse<CommentActivity> r = await SendAsync<ItemResponse<CommentActivity>>(HttpMethod.Post, $"tickets/{ticketId:D}/attachments", query, body, null, CallerOffset(timezoneOffset), cancellationToken);
-        return r.Item ?? throw TicketingApiException.Unknown(HttpStatusCode.OK, "The Ticketing API reported success but returned no attachment activity.");
+        return await SendItemAsync<CommentActivity>(
+            HttpMethod.Post, $"tickets/{ticketId:D}/attachments", query, body, CallerOffset(timezoneOffset),
+            "The Ticketing API reported success but returned no attachment activity.", cancellationToken);
     }
 
     public Task<ListResponse<Attachment>> ListActivityAttachmentsAsync(string activityId, int? timezoneOffset, CancellationToken cancellationToken) =>
@@ -220,11 +225,10 @@ public sealed class TicketingClient
     /// True for a read made on behalf of every caller (the instance cache): it is charged only to the process-wide quota,
     /// never to the caller who happened to start it, so one caller's used-up share can't fail the others waiting on it.
     /// </param>
-    public async Task<Instance> GetInstanceAsync(int? timezoneOffset, CancellationToken cancellationToken, bool shared = false)
-    {
-        ItemResponse<Instance> r = await SendAsync<ItemResponse<Instance>>(HttpMethod.Get, "instance", [], null, null, CallerOffset(timezoneOffset), cancellationToken, chargeCaller: !shared);
-        return r.Item ?? throw new TicketingApiException("The Ticketing API returned no instance details.");
-    }
+    public async Task<Instance> GetInstanceAsync(int? timezoneOffset, CancellationToken cancellationToken, bool shared = false) =>
+        await SendItemAsync<Instance>(
+            HttpMethod.Get, "instance", [], null, CallerOffset(timezoneOffset),
+            "The Ticketing API returned no instance details.", cancellationToken, chargeCaller: !shared);
 
     /// <param name="shared">As for <see cref="GetInstanceAsync"/>.</param>
     public Task<ListResponse<TagCategory>> ListTagCategoriesAsync(CancellationToken cancellationToken, bool shared = false) =>
@@ -265,6 +269,33 @@ public sealed class TicketingClient
         }
 
         return new Uri(sb.ToString(), UriKind.Absolute);
+    }
+
+    /// <summary>
+    /// A request answered with one item. A success without it is a failure, reported as <paramref name="missing"/> with
+    /// <paramref name="message"/>: for a write, one that may have been made, since the API said it was.
+    /// </summary>
+    private async Task<T> SendItemAsync<T>(
+        HttpMethod method,
+        string path,
+        IEnumerable<KeyValuePair<string, string?>> query,
+        object? body,
+        int? timezone,
+        string message,
+        CancellationToken cancellationToken,
+        bool? idempotent = null,
+        bool chargeCaller = true,
+        HttpStatusCode missing = HttpStatusCode.OK)
+        where T : class
+    {
+        ItemResponse<T> r = await SendAsync<ItemResponse<T>>(method, path, query, body, continuationToken: null, timezone, cancellationToken, idempotent, chargeCaller);
+        if (r.Item is not null)
+        {
+            return r.Item;
+        }
+
+        LogFailure(method, path, "a success status but nothing in the answer");
+        throw Failure(method, idempotent ?? method != HttpMethod.Post, mayHaveBeenProcessed: true, missing, message, null);
     }
 
     private async Task<T> SendAsync<T>(
@@ -311,9 +342,20 @@ public sealed class TicketingClient
             {
                 (done, result, retryDelay, reached) = await AttemptAsync<T>(method, path, uri, body, continuationToken, idempotent, callerKey, attempt, cancellationToken);
             }
-            catch (TicketingApiException ex) when (mayHaveBeenProcessed && method != HttpMethod.Get && !ex.MayHaveBeenCarriedOut)
+            catch (TicketingApiException ex)
             {
-                throw Failure(method, idempotent, mayHaveBeenProcessed: true, ex.StatusCode, ex.Message + " An earlier attempt may have been carried out.", ex);
+                if (ex.Throttled)
+                {
+                    // Never sent, so nothing else logs it, and a tool that carries on without the answer won't say so.
+                    _logger.LogWarning("Ticketing API {Method} /{Path} held back by a request limit on this server (attempt {Attempt}); not retrying.", method, path, attempt);
+                }
+
+                if (mayHaveBeenProcessed && method != HttpMethod.Get && !ex.MayHaveBeenCarriedOut)
+                {
+                    throw Failure(method, idempotent, mayHaveBeenProcessed: true, ex.StatusCode, ex.Message + " An earlier attempt may have been carried out.", ex);
+                }
+
+                throw;
             }
 
             if (done)
@@ -356,7 +398,7 @@ public sealed class TicketingClient
             // request that carries the API key. Tool validation rejects such tokens too; this guards every caller.
             if (!IsSafeHeaderValue(continuationToken))
             {
-                throw new TicketingApiException("The continuation token contains characters that can't be sent. Pass back the value the API returned.");
+                throw new TicketingApiException("The continuation token contains characters that can't be sent. Pass back the value the API returned.") { InvalidArgument = true };
             }
 
             request.Headers.TryAddWithoutValidation("continuationToken", continuationToken);
@@ -405,12 +447,14 @@ public sealed class TicketingClient
         {
             ServiceMetrics.RecordUpstreamRequest(method, MetricOperation(path), statusCode: null, errorType: "network_error", durationMs: ServiceMetrics.ElapsedMilliseconds(_timeProvider, started));
             ServiceMetrics.RecordUpstreamFailure(MetricOperation(path), statusCode: null, "network_error");
+            LogFailure(method, path, $"{ex.HttpRequestError} (attempt {attempt})");
             throw Failure(method, idempotent, mayHaveBeenProcessed: !IsPreSendFailure(ex), null, $"Could not reach the Ticketing API ({ex.HttpRequestError}).", ex);
         }
         catch (TaskCanceledException ex) when (!exchange.IsCancellationRequested)
         {
             ServiceMetrics.RecordUpstreamRequest(method, MetricOperation(path), statusCode: null, errorType: "timeout", durationMs: ServiceMetrics.ElapsedMilliseconds(_timeProvider, started));
             ServiceMetrics.RecordUpstreamFailure(MetricOperation(path), statusCode: null, "timeout");
+            LogFailure(method, path, $"a timeout (attempt {attempt})");
             throw Failure(method, idempotent, mayHaveBeenProcessed: true, null, $"The Ticketing API did not respond within {_options.RequestTimeoutSeconds} seconds.", ex);
         }
         catch (OperationCanceledException)
@@ -427,15 +471,15 @@ public sealed class TicketingClient
                 TimeSpan elapsed = _timeProvider.GetElapsedTime(started);
                 _logger.LogDebug("Ticketing API {Method} /{Path} -> {Status} in {ElapsedMs} ms", method, path, (int)response.StatusCode, (long)elapsed.TotalMilliseconds);
 
-                if (IsRetryable(response.StatusCode, idempotent) && attempt < MaxAttempts)
+                if (IsRetryable(response.StatusCode, idempotent) && attempt < MaxAttempts && !(RetryAfter(response) > MaxRetryDelay))
                 {
                     ServiceMetrics.RecordUpstreamFailure(
                         MetricOperation(path),
                         (int)response.StatusCode,
                         (int)response.StatusCode >= 500 ? "server_error" : "client_error");
                     ServiceMetrics.RecordUpstreamRetry(method, MetricOperation(path));
-                    _logger.LogWarning("Ticketing API {Method} /{Path} returned {Status} (attempt {Attempt}); retrying.", method, path, (int)response.StatusCode, attempt);
-                    return (false, default, Backoff(attempt, response.Headers.RetryAfter), (int)response.StatusCode >= 500);
+                    _logger.LogWarning("Ticketing API {Method} /{Path} returned {Status} (attempt {Attempt}{RetryAfter}); retrying.", method, path, (int)response.StatusCode, attempt, DescribeRetryAfter(response));
+                    return (false, default, Backoff(attempt, RetryAfter(response)), (int)response.StatusCode >= 500);
                 }
 
                 // The headers arrived, so the API received the request. A 4xx refused it, whatever its body says, so a body
@@ -512,9 +556,27 @@ public sealed class TicketingClient
         {
             string errorType = FailureErrorType(ex);
             ServiceMetrics.RecordUpstreamFailure(MetricOperation(path), ex.StatusCode is { } status ? (int)status : null, errorType);
+            // The API turning this server away (a rejected key, say) lasts until someone acts, so it is an error.
+            LogFailure(
+                method, path, $"{(int)response.StatusCode} ({errorType}) (attempt {attempt}{DescribeRetryAfter(response)})",
+                response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden ? LogLevel.Error : LogLevel.Warning);
             throw;
         }
     }
+
+    /// <summary>
+    /// A request that failed for good, so a failure can be traced to its ticket and time when asking the vendor about it.
+    /// The path holds IDs only. The API's own message is left out: it can quote the ticket.
+    /// </summary>
+    private void LogFailure(HttpMethod method, string path, string what, LogLevel level = LogLevel.Warning) =>
+        _logger.Log(level, "Ticketing API {Method} /{Path} failed with {What}; not retrying.", method, path, what);
+
+    /// <summary>How long the API asked to wait, which it may give in seconds or as a time; null when it didn't ask.</summary>
+    private TimeSpan? RetryAfter(HttpResponseMessage response) =>
+        response.Headers.RetryAfter is { } header && (header.Delta ?? header.Date - _timeProvider.GetUtcNow()) is { } wait && wait > TimeSpan.Zero ? wait : null;
+
+    private string DescribeRetryAfter(HttpResponseMessage response) =>
+        RetryAfter(response) is { } wait ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $", Retry-After {wait.TotalSeconds:0} s") : "";
 
     private static string FailureErrorType(TicketingApiException exception)
     {
@@ -713,11 +775,11 @@ public sealed class TicketingClient
 
     private static readonly TimeSpan MaxTimer = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
 
-    private static TimeSpan Backoff(int attempt, RetryConditionHeaderValue? retryAfter)
+    private static TimeSpan Backoff(int attempt, TimeSpan? retryAfter)
     {
-        if (retryAfter?.Delta is TimeSpan delta && delta > TimeSpan.Zero)
+        if (retryAfter is TimeSpan wait)
         {
-            return delta > MaxRetryDelay ? MaxRetryDelay : delta;
+            return wait;   // at most MaxRetryDelay: a request asked to wait longer isn't retried
         }
 
         double baseMs = 400 * Math.Pow(2, attempt - 1);

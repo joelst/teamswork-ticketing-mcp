@@ -187,7 +187,8 @@ internal sealed partial class InstanceLookup
 
         if (byId is not null || byEmail is not null)
         {
-            throw new McpException(
+            throw ExpectedToolErrors.Refusal(
+                "the ID and email of different people",
                 $"'{paramName}' mixes the ID and email of different people ({(byId ?? byEmail)!.Name} is in the assignee list with other " +
                 "details). Give just the listed person's email (get_instance shows each assignee as name and email).");
         }
@@ -204,13 +205,16 @@ internal sealed partial class InstanceLookup
         // (and ignored in the comparison); no other invisible character belongs in a name.
         if (given.Name.EnumerateRunes().Any(r => IsInvisible(r) && r.Value is not (0x200C or 0x200D)))
         {
-            throw new McpException($"'{paramName}' name contains invisible characters. Give the person's name as it should appear.");
+            throw ExpectedToolErrors.Refusal(
+                "a person's name with invisible characters",
+                $"'{paramName}' name contains invisible characters. Give the person's name as it should appear.");
         }
 
         IReadOnlySet<string> givenSkeletons = NameSkeletons(given.Name);
         if (people.FirstOrDefault(p => NameSkeletons(p.Name).Overlaps(givenSkeletons)) is Persona namesake)
         {
-            throw new McpException(
+            throw ExpectedToolErrors.Refusal(
+                "a person outside the assignee list under a listed person's name",
                 $"'{paramName}' uses the name of {namesake.Name}, who is in the assignee list with a different ID and email. Use their " +
                 "details from get_instance; if this is someone else with the same name, add something that tells them apart, such as " +
                 "their organisation.");
@@ -219,7 +223,8 @@ internal sealed partial class InstanceLookup
         // A listed person's email can't be imitated with look-alike letters in its local part (the domain is ASCII already).
         if (!given.Email.All(char.IsAscii))
         {
-            throw new McpException(
+            throw ExpectedToolErrors.Refusal(
+                "a person outside the assignee list whose email could pass for another",
                 $"'{paramName}' email must be all ASCII for someone outside the assignee list, so it can't pass for a listed person's address.");
         }
 
@@ -233,7 +238,8 @@ internal sealed partial class InstanceLookup
 
         if (externalDomains is { Count: > 0 } && !externalDomains.Contains(ToolValidation.EmailDomain(given.Email)))
         {
-            throw new McpException(
+            throw ExpectedToolErrors.Refusal(
+                "a person outside the allowed email domains",
                 $"'{paramName}' '{given.Email}' is outside the email domains allowed for people not in the assignee list " +
                 $"(Ticketing:ExternalEmailDomains: {string.Join(", ", externalDomains.Order(StringComparer.OrdinalIgnoreCase))}).");
         }

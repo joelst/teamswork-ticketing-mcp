@@ -178,7 +178,7 @@ choose a folder for it, and it can only read files inside that folder:
 }
 ```
 
-Put it in the secrets file (or set `Ticketing__UploadRoot`) and restart the client; the tool list then has 21 tools.
+Put it in the secrets file (or set `Ticketing__UploadRoot`) and restart the client; the tool list then has 20 tools.
 Save or copy the files you want to send into that folder, then ask the agent to upload them by name, as they appear
 in the folder (letter case included). A OneDrive folder works. The folder must exist and must be a dedicated one: the
 server refuses to start with a drive root, a folder that contains your home folder, the application data or
@@ -213,7 +213,7 @@ example, replace `<exe>` with the full path to the executable:
 Write the path out in full: not every client expands `~` or environment variables in the command. For the portable
 build, the command is `dotnet` and the arguments are `<folder>/TeamsWork.Ticketing.Mcp.dll --stdio`.
 
-Every client should then list `teamswork-ticketing` with 20 tools (21 with [file uploads](#file-uploads) on). Try "list my five most recent open tickets".
+Every client should then list `teamswork-ticketing` with 19 tools (20 with [file uploads](#file-uploads) on). Try "list my five most recent open tickets".
 
 ### Claude Code
 

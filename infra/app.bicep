@@ -167,6 +167,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'Entra__PublicBaseUrl', value: publicBaseUrl }
             { name: 'Ticketing__ExternalEmailDomains', value: externalEmailDomains }
           ], serviceAccountEnv, clientApplicationIdsEnv)
+          // The default timeout is one second, which a quarter of a vCPU overruns now and then while the app is healthy.
           probes: [
             {
               type: 'Startup'
@@ -179,12 +180,14 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
               type: 'Liveness'
               httpGet: { path: '/healthz', port: 8080, scheme: 'HTTP' }
               periodSeconds: 30
+              timeoutSeconds: 5
               failureThreshold: 3
             }
             {
               type: 'Readiness'
               httpGet: { path: '/healthz', port: 8080, scheme: 'HTTP' }
               periodSeconds: 10
+              timeoutSeconds: 5
               failureThreshold: 3
             }
           ]

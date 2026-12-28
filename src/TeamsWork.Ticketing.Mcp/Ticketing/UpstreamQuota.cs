@@ -83,7 +83,8 @@ public sealed class UpstreamQuota : IDisposable
         throw new TicketingApiException(
             $"You have used your share of the Ticketing API quota ({_perMinute} requests a minute per caller). Wait a minute and " +
             "retry. Tools that read many tickets (get_queue, list_sla_risk, count_tickets, the bulk update tools, and ticket-number " +
-            "lookups) use several requests each; narrow them with filters.") { Throttled = true };
+            "lookups) use several requests each; narrow them with filters. get_ticket_brief usually takes three or more, so read " +
+            "fewer tickets at a time.") { Throttled = true };
     }
 
     public void Dispose() => _limiter?.Dispose();
