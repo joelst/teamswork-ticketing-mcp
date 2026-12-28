@@ -588,7 +588,7 @@ public sealed class UsabilityTests
 
         McpException ex = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(new TagRef { Text = "shared" }, 0, categories));
 
-        Assert.Contains("Kind, Other", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("'Kind: shared' or 'Other: shared'", ex.Message, StringComparison.Ordinal);
         Assert.Equal(new Ticketing.Models.TicketTag("cat3", "Shared"), InstanceLookup.MatchTag(new TagRef { TagCategoryId = "other", Text = "shared" }, 0, categories));
     }
 

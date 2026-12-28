@@ -26,6 +26,9 @@ internal sealed partial class InstanceLookup
     private Instance? _instance;
     private bool _refreshed;
 
+    // The tags as this call has read them itself. Once it has, all of it goes by them (see CategoriesForAsync).
+    private IReadOnlyList<TagCategory>? _tagsRead;
+
     public InstanceLookup(TicketingClient client, InstanceCache cache, int? timezoneOffset, CancellationToken cancellationToken, IReadOnlySet<string>? externalDomains = null)
     {
         _client = client;
@@ -62,12 +65,7 @@ internal sealed partial class InstanceLookup
         }
 
         // Deleted categories too, though none of their tags can be added: a text that was a tag of one isn't another's.
-        IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken, includeDeleted: true);
-        if (tags.Any(t => IsUnlistedText(t, categories)))
-        {
-            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken, includeDeleted: true);
-        }
-
+        IReadOnlyList<TagCategory> categories = await CategoriesForAsync(tags);
         try
         {
             return tags.Select((t, i) => MatchTag(t, i, categories, paramName)).ToList();
@@ -75,7 +73,7 @@ internal sealed partial class InstanceLookup
         catch (McpException ex) when (IsMiss(ex))
         {
             // A tag added since the cache was filled isn't in it yet: read the tags once more before giving up.
-            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken, includeDeleted: true);
+            categories = await CategoriesAsync(refresh: true);
             return tags.Select((t, i) => MatchTag(t, i, categories, paramName)).ToList();
         }
     }
@@ -88,15 +86,14 @@ internal sealed partial class InstanceLookup
     /// </summary>
     public async Task<List<TicketTag>> CurrentTagsAsync(JsonElement? ticketTags)
     {
-        IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken, includeDeleted: true);
+        IReadOnlyList<TagCategory> categories = await CategoriesAsync(refresh: false);
         try
         {
             return TagEdits.Current(ticketTags, categories);
         }
         catch (McpException ex) when (IsMiss(ex))
         {
-            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken, includeDeleted: true);
-            return TagEdits.Current(ticketTags, categories);
+            return TagEdits.Current(ticketTags, await CategoriesAsync(refresh: true));
         }
     }
 
@@ -107,21 +104,41 @@ internal sealed partial class InstanceLookup
     /// </summary>
     public async Task<IReadOnlyList<TagCategory>> TagCategoriesAsync(IReadOnlyList<TagRef> remove)
     {
-        IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken, includeDeleted: true);
-        bool missing = remove.Any(r => IsUnlistedText(r, categories) ||
-            (!string.IsNullOrWhiteSpace(r.TagCategoryId) && TagEdits.FindCategory(r.TagCategoryId.Trim(), categories) is null));
-        if (missing)
+        IReadOnlyList<TagCategory> categories = await CategoriesForAsync(remove);
+        if (remove.Any(r => !string.IsNullOrWhiteSpace(r.TagCategoryId) && TagEdits.FindCategory(r.TagCategoryId.Trim(), categories) is null))
         {
-            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken, includeDeleted: true);
+            categories = await CategoriesAsync(refresh: true);
         }
 
         return categories.OrderBy(c => c.Deleted == true).ToList();
     }
 
+    private async Task<IReadOnlyList<TagCategory>> CategoriesAsync(bool refresh) =>
+        _tagsRead ?? await _cache.GetTagCategoriesAsync(_client, refresh, _cancellationToken, includeDeleted: true);
+
     /// <summary>
-    /// A tag given by a text that isn't one in these categories. It may be a category and a tag, but only if no tag has that
-    /// very text, so the list is read again before it is taken for one (the cache keeps that to once in 30 seconds).
+    /// The tag categories, deleted ones too, for reading the tags <paramref name="given"/>. A text the cached list doesn't have
+    /// may be a tag added since. If it would be taken for a category and its tag, that is another tag, so the list is read from
+    /// the API first: the cache re-reads only once in 30 seconds, and refusing instead would refuse the very text an error
+    /// just said to write. Any other such text can only be refused, so for that the cache's own re-read is enough.
     /// </summary>
+    private async Task<IReadOnlyList<TagCategory>> CategoriesForAsync(IReadOnlyList<TagRef> given)
+    {
+        IReadOnlyList<TagCategory> categories = await CategoriesAsync(refresh: false);
+        if (_tagsRead is not null || !given.Any(t => IsUnlistedText(t, categories)))
+        {
+            return categories;
+        }
+
+        if (given.Any(t => IsUnlistedText(t, categories) && Qualified(t.Text!.Trim(), categories) is not null))
+        {
+            return _tagsRead = (await _client.ListTagCategoriesAsync(_cancellationToken)).Items ?? [];
+        }
+
+        return await CategoriesAsync(refresh: true);
+    }
+
+    /// <summary>A tag given by a text that isn't one in these categories.</summary>
     private static bool IsUnlistedText(TagRef tag, IReadOnlyList<TagCategory> categories) =>
         string.IsNullOrWhiteSpace(tag.TagCategoryId) && tag.Text is string text && !TagEdits.IsListed(text, categories);
 
@@ -456,8 +473,9 @@ internal sealed partial class InstanceLookup
             }
 
             // The tag there is to add, when what the text says is a deleted one.
-            string Instead() => Qualified(text, active) is TagRef other && active.Find(c => c.Id == other.TagCategoryId && Has(c, other.Text)) is TagCategory its
-                ? $" If you mean the tag '{other.Text}' of '{its.Text}', write {TagEdits.WithCategory(its, other.Text, categories)}."
+            string Instead() => Qualified(text, active) is TagRef other && active.Find(c => c.Id == other.TagCategoryId && Has(c, other.Text)) is TagCategory its &&
+                TagEdits.WithCategory(its, other.Text, categories) is string way
+                ? $" If you mean the tag '{other.Text}' of '{its.Text}', write {way}."
                 : "";
 
             return owners.Count switch
@@ -469,8 +487,8 @@ internal sealed partial class InstanceLookup
                 0 when qualified is not null => MatchTag(qualified, index, categories, paramName),
                 0 => throw Miss($"'{paramName}[{index}].text' '{text}' isn't a tag in any category. list_tag_categories lists them."),
                 _ => throw new McpException(
-                    $"'{paramName}[{index}].text' '{text}' is a tag in more than one category ({string.Join(", ", owners.Select(c => c.Text ?? c.Id))}); " +
-                    $"write it with the category you mean, as in {TagEdits.WithCategory(owners[0], text, categories)}."),
+                    $"'{paramName}[{index}].text' '{text}' is a tag in more than one category. " +
+                    TagEdits.WithEachCategory(owners, text, categories, onTicket: null, otherwise: ", as other tags have every text it could be")),
             };
         }
 

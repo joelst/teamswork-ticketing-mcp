@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -353,7 +354,7 @@ public sealed class AgentInputTests
     }
 
     [Theory]
-    [InlineData("""["VPN"]""", "more than one category (Network, Access); write it with the category you mean, as in 'Network: VPN'")]
+    [InlineData("""["VPN"]""", "in more than one category. Write it with the category you mean: 'Network: VPN' or 'Access: VPN'.")]
     [InlineData("""["Network: Badge"]""", "'Badge' is not a tag in category 'Network'")]
     [InlineData("""["Printer: Toner"]""", "'Printer: Toner' isn't a tag in any category")]
     public async Task A_tag_that_is_not_certain_is_refused(string tags, string expected)
@@ -514,29 +515,135 @@ public sealed class AgentInputTests
     }
 
     // What a refusal says to write has to work, and to be text, which is all the listed input takes: where "Hardware: Laptop" is
-    // a tag itself, the category goes by its ID, and where that is one too, without the space.
+    // a tag itself, the category goes by its ID, and where that is one too, without the space. Where every way is another tag,
+    // none is offered. Each category is named, as an agent that means the second would copy the way the first is written.
     [Theory]
-    [InlineData("Laptop", "'Hardware: Laptop'")]
-    [InlineData("Laptop, Hardware: Laptop", "'hw: Laptop'")]
-    [InlineData("Laptop, Hardware: Laptop, hw: Laptop", "'Hardware:Laptop'")]
-    [InlineData("Laptop, Hardware: Laptop, hw: Laptop, Hardware:Laptop", "'hw:Laptop'")]
-    public void A_tag_in_two_categories_is_refused_with_a_way_to_write_it(string listed, string expected)
+    [InlineData("", "Hardware: Laptop", "Loans: Laptop")]
+    [InlineData("Hardware: Laptop", "hw: Laptop", "Loans: Laptop")]
+    [InlineData("Loans: Laptop", "Hardware: Laptop", "lo: Laptop")]
+    [InlineData("Hardware: Laptop, hw: Laptop", "Hardware:Laptop", "Loans: Laptop")]
+    [InlineData("Hardware: Laptop, hw: Laptop, Hardware:Laptop", "hw:Laptop", "Loans: Laptop")]
+    [InlineData("Hardware: Laptop, hw: Laptop, Hardware:Laptop, hw:Laptop, Hardware:  Laptop, hw:  Laptop", null, "Loans: Laptop")]
+    public void A_tag_in_two_categories_is_refused_with_a_way_to_write_each(string listed, string? hardware, string loans)
     {
-        string literals = string.Join(',', listed.Split(", ").Skip(1).Select(t => $$"""{"text":"{{t}}","deleted":true}"""));
+        string literals = string.Join(',', listed.Split(", ", StringSplitOptions.RemoveEmptyEntries).Select(t => $$"""{"text":"{{t}}","deleted":true}"""));
         List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>(
             $$"""[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"lo","text":"Loans","tags":[{"text":"Laptop"}]},{"id":"as","text":"Assets","tags":[{{literals}}]}]""")!;
         List<TicketTag> current = [new("hw", "Laptop"), new("lo", "Laptop")];
 
-        McpException remove = Assert.Throws<McpException>(() => TagEdits.Apply(current, [], [new TagRef { Text = "Laptop" }], categories));
-        McpException add = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(new TagRef { Text = "Laptop" }, 0, categories));
-        var suggested = new TagRef { Text = expected.Trim('\'') };
-        (List<TicketTag> left, _) = TagEdits.Apply(current, [], [suggested], categories);
+        string remove = Assert.Throws<McpException>(() => TagEdits.Apply(current, [], [new TagRef { Text = "Laptop" }], categories)).Message;
+        string add = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(new TagRef { Text = "Laptop" }, 0, categories)).Message;
 
-        Assert.Contains($"as in {expected}", remove.Message, StringComparison.Ordinal);
-        Assert.Contains($"as in {expected}", add.Message, StringComparison.Ordinal);
-        Assert.Equal("lo", Assert.Single(left).TagCategoryId);
-        Assert.Equal("hw", InstanceLookup.MatchTag(suggested, 0, categories).TagCategoryId);
+        foreach (string message in new[] { remove, add })
+        {
+            Assert.Equal(new[] { hardware, loans }.OfType<string>(), Suggested(message));
+            Assert.Equal(hardware is null, message.Contains("No text can name the one in Hardware", StringComparison.Ordinal));
+        }
+
+        Assert.Equal(hardware is null, remove.Contains("the whole list in 'tags'", StringComparison.Ordinal));
+        foreach ((string? way, string id) in new[] { (hardware, "hw"), (loans, "lo") }.Where(w => w.Item1 is not null))
+        {
+            (List<TicketTag> left, _) = TagEdits.Apply(current, [], [new TagRef { Text = way! }], categories);
+            Assert.NotEqual(id, Assert.Single(left).TagCategoryId);
+            Assert.Equal(new TicketTag(id, "Laptop"), InstanceLookup.MatchTag(new TagRef { Text = way! }, 0, categories));
+        }
     }
+
+    // The same where the text could be a tag the help desk no longer lists, or one it deleted.
+    [Fact]
+    public void No_text_is_suggested_that_another_tag_has()
+    {
+        const string Others = """{"text":"hw: Laptop"},{"text":"Hardware:Laptop"},{"text":"hw:Laptop"},{"text":"Hardware:  Laptop"},{"text":"hw:  Laptop"}""";
+        static List<TagCategory> With(string tags) => JsonSerializer.Deserialize<List<TagCategory>>(
+            $$"""[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"as","text":"Assets","tags":[{{tags}}]}]""")!;
+        var text = new TagRef { Text = "Hardware: Laptop" };
+
+        string remove = Assert.Throws<McpException>(() => TagEdits.Apply([new("as", "Hardware: Laptop")], [], [text], With(Others))).Message;
+        string add = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(text, 0, With($$"""{{Others}},{"text":"Hardware: Laptop","deleted":true}"""))).Message;
+
+        Assert.Contains("For the category's tag, pass the whole list in 'tags' without it; for the other, write 'Assets: Hardware: Laptop'.", remove, StringComparison.Ordinal);
+        Assert.EndsWith("was deleted from the help desk's tags, so it can't be added.", add, StringComparison.Ordinal);
+    }
+
+    // The way a refusal gives is used at once, so it has to work while the tags just read are still fresh.
+    [Fact]
+    public async Task What_a_refusal_says_to_write_works_at_once()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool refused, string text) = await host.CallAsync("create_ticket", """{"title":"x","tags":["VPN"]}""");
+        List<string> ways = Suggested(text);
+        foreach (string way in ways)
+        {
+            (bool error, string reply) = await host.CallAsync("create_ticket", $$"""{"title":"x","tags":["{{way}}"]}""");
+            Assert.False(error, reply);
+        }
+
+        Assert.True(refused, text);
+        Assert.Equal(["Network: VPN", "Access: VPN"], ways);
+        Assert.Equal(["net/VPN", "acc/VPN"], host.Requests.Where(r => r.Method != HttpMethod.Get).Select(r => Tags(JsonDocument.Parse(r.Body!).RootElement.GetProperty("ticket"))));
+    }
+
+    // The cache answers a re-read with a copy up to 30 seconds old. A tag added since then may have the very text that would
+    // otherwise be read as a category and its tag, so the tags are really read before it is.
+    [Theory]
+    [InlineData("create_ticket", """{"title":"x","tags":["Hardware: Laptop"]}""", "", "as/Hardware: Laptop")]
+    [InlineData("update_ticket", """{"ticket":"66666666-6666-6666-6666-666666666666","addTags":["Hardware: Laptop"]}""", "\"Desk\"", "as/Desk as/Hardware: Laptop")]
+    [InlineData("update_ticket", """{"ticket":"66666666-6666-6666-6666-666666666666","removeTags":["Hardware: Laptop"]}""", "\"Laptop\",\"Desk\"", "hw/Laptop as/Desk")]
+    [InlineData("update_ticket", """{"ticket":"66666666-6666-6666-6666-666666666666","removeTags":["Hardware: Laptop"]}""", "\"Laptop\",\"Hardware: Laptop\"", "hw/Laptop")]
+    [InlineData("update_ticket", """{"ticket":"66666666-6666-6666-6666-666666666666","addTags":["Hardware: Laptop"],"removeTags":["Assets: Desk"]}""", "\"Desk\"", "as/Hardware: Laptop")]
+    public async Task A_text_is_read_as_a_tag_added_a_moment_ago(string tool, string arguments, string onTicket, string written)
+    {
+        await using ToolHost host = await NewTagAsync(onTicket);
+
+        (bool error, string text) = await host.CallAsync(tool, arguments);
+
+        Assert.False(error, text);
+        Assert.Equal(written, Tags(host.Written()));
+        Assert.Equal(2, host.Requests.Count(r => r.Path.EndsWith("/tags", StringComparison.Ordinal)));   // the first by NewTagAsync
+    }
+
+    [Fact]
+    public async Task A_bulk_removal_is_read_as_a_tag_added_a_moment_ago()
+    {
+        await using ToolHost host = await NewTagAsync("\"Laptop\"");
+
+        (bool error, string text) = await host.CallAsync("preview_bulk_update", $$$"""{"tickets":["{{{ToolHost.TicketId}}}"],"set":{"removeTags":["Hardware: Laptop"]}}""");
+
+        Assert.False(error, text);
+        Assert.Equal(2213, Assert.Single(JsonDocument.Parse(text).RootElement.GetProperty("unchanged").EnumerateArray()).GetInt32());
+    }
+
+    [Fact]
+    public async Task Nothing_is_written_when_the_tags_cannot_be_read_again()
+    {
+        await using ToolHost host = await NewTagAsync("", unreadable: true);
+
+        (bool error, string text) = await host.CallAsync("create_ticket", """{"title":"x","tags":["Hardware: Laptop"]}""");
+
+        Assert.True(error, text);
+        Assert.DoesNotContain(host.Requests, r => r.Method != HttpMethod.Get);
+    }
+
+    /// <summary>A help desk whose tags were just read, and where Assets then got a tag that reads like Hardware's "Laptop".</summary>
+    private static async Task<ToolHost> NewTagAsync(string onTicket, bool unreadable = false)
+    {
+        const string Added = ",{\"text\":\"Hardware: Laptop\"}";
+        int reads = 0;
+        ToolHost host = await ToolHost.StartAsync(r =>
+            r.RequestUri!.AbsolutePath.EndsWith("/tags", StringComparison.Ordinal)
+                ? Interlocked.Increment(ref reads) > 1 && unreadable ? FakeHttpHandler.Json(HttpStatusCode.Forbidden, "{}")
+                    : ToolHost.Ok($$"""{"items":[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"as","text":"Assets","tags":[{"text":"Desk"}{{(reads > 1 ? Added : "")}}]}]}""")
+                : r.Method == HttpMethod.Get && r.RequestUri.AbsolutePath.EndsWith(ToolHost.TicketId, StringComparison.Ordinal)
+                    ? ToolHost.Ok($$$"""{"item":{"id":"{{{ToolHost.TicketId}}}","ticketNo":2213,"title":"T","status":"Open","_ts":1700000000,"tags":[{{{onTicket}}}]}}""")
+                    : null);
+        await host.CallAsync("list_tag_categories", "{}");
+        return host;
+    }
+
+    /// <summary>What an error says to write: the texts in quotes after "you mean:".</summary>
+    private static List<string> Suggested(string message) =>
+        Regex.Matches(message[(message.IndexOf("you mean:", StringComparison.Ordinal) + 9)..], "'([^']*: ?[^']*)'").Select(m => m.Groups[1].Value).ToList();
 
     // The category's name can be read as another's too: two of the same name, or one whose name goes on where the tag begins.
     [Theory]

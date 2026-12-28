@@ -1408,9 +1408,11 @@ public sealed class QueueBriefBulkTests
         List<TagCategory> categories = Parse<ListResponse<TagCategory>>("""{"items":[{"id":"net","text":"Network"},{"id":"prod","text":"Products"}]}""").Items!.ToList();
 
         McpException ex = Assert.Throws<McpException>(() => TagEdits.Apply(current, [], [new TagRef { Text = "vpn" }], categories));
+        McpException gone = Assert.Throws<McpException>(() => TagEdits.Apply(current, [], [new TagRef { Text = "vpn" }], [categories[0]]));
         (List<TicketTag> tags, _) = TagEdits.Apply(current, [], [new TagRef { Text = "VPN", TagCategoryId = "Products" }], categories);
 
-        Assert.Contains("Network, Products", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("'Network: vpn' or 'Products: vpn'", ex.Message, StringComparison.Ordinal);
+        Assert.EndsWith("'Network: vpn'. No text can name the one in prod: for that, pass the whole list in 'tags' instead.", gone.Message, StringComparison.Ordinal);
         Assert.Equal([new TicketTag("net", "VPN")], tags);
     }
 

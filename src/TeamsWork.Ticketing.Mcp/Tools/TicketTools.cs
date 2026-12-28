@@ -285,8 +285,9 @@ public sealed class TicketTools
                 List<TicketTag> toAdd = await lookup.TagsAsync(addTags, "addTags") ?? [];
                 Ticket existing = await _client.GetTicketAsync(id, includeHtml: false, timezoneOffset, cancellationToken);
                 _cache.Seen(existing);
+                IReadOnlyList<TagCategory> categories = await lookup.TagCategoriesAsync(removeTags ?? []);
                 List<TicketTag> current = await lookup.CurrentTagsAsync(existing.Tags);
-                (newTags, tagWarning) = TagEdits.Apply(current, toAdd, removeTags ?? [], await lookup.TagCategoriesAsync(removeTags ?? []));
+                (newTags, tagWarning) = TagEdits.Apply(current, toAdd, removeTags ?? [], categories);
             }
 
             var write = new TicketWrite
