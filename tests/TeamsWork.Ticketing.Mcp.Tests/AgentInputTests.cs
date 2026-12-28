@@ -258,6 +258,31 @@ public sealed class AgentInputTests
             JsonDocument.Parse(text).RootElement.GetProperty("changed").GetProperty("customFields").EnumerateArray().Select(f => f.GetString()!));
     }
 
+    // Someone from outside can share a listed person's first name. Told to give the name alone, an agent would write the
+    // listed person instead, so the refusal has to lead to the one who has the address.
+    [Fact]
+    public async Task Someone_outside_the_list_with_a_listed_first_name_is_not_turned_into_the_listed_person()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync("create_ticket", """{"title":"x","requestor":"Jane <jane@outside.test>"}""");
+        (bool emailError, string email) = await host.CallAsync("create_ticket", """{"title":"x","requestor":"jane@outside.test"}""");
+
+        Assert.True(error, text);
+        Assert.Contains("give the email alone", text, StringComparison.Ordinal);
+        Assert.Contains("id, name, and email together", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("just the name", text, StringComparison.Ordinal);
+        Assert.True(emailError, email);
+        Assert.Contains("id, name, and email together", email, StringComparison.Ordinal);
+        Assert.DoesNotContain(host.Requests, r => r.Method != HttpMethod.Get);
+
+        (bool wholeError, string whole) = await host.CallAsync(
+            "create_ticket", """{"title":"x","requestor":{"id":"jane@outside.test","name":"Jane","email":"jane@outside.test"}}""");
+
+        Assert.False(wholeError, whole);
+        Assert.Equal("jane@outside.test", host.Written().GetProperty("requestor").GetProperty("email").GetString());
+    }
+
     [Fact]
     public async Task Someone_outside_the_list_can_still_be_the_requestor_as_an_object()
     {

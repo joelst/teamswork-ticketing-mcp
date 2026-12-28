@@ -301,7 +301,8 @@ internal sealed partial class InstanceLookup
             IReadOnlySet<string> skeletons = NameSkeletons(name);
             if (people.Find(p => StartsAWord(p.Name!, name) || NameSkeletons(p.Name).Overlaps(skeletons)) is { } namesake)
             {
-                throw Mismatch($"'{paramName}': {namesake.Name} is {namesake.Email} in the assignee list, not '{email}'. Give just the name, or just the email, of who you mean.");
+                throw Mismatch($"'{paramName}': {namesake.Name} is {namesake.Email} in the assignee list, not '{email}'. " +
+                    $"If you mean whoever has {email}, give the email alone or, for a requestor or people field, id, name, and email together.");
             }
         }
 
