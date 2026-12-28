@@ -108,7 +108,7 @@ internal static class TagEdits
             {
                 throw new McpException(
                     $"The ticket has '{text}' in more than one category ({string.Join(", ", owners.Select(id => categories.FirstOrDefault(c => c.Id == id)?.Text ?? id))}); " +
-                    $"write it as 'Category: {text}' to say which.");
+                    $"write it with the category you mean, as in '{(categories.FirstOrDefault(c => c.Id == owners[0]) is { } category ? WithCategory(category, text, categories) : $"{owners[0]}: {text}")}'.");
             }
         }
 
@@ -144,6 +144,10 @@ internal static class TagEdits
     /// <summary>Whether a category has a tag with this very text, a deleted one included: a ticket can still have it.</summary>
     internal static bool IsListed(string text, IReadOnlyList<TagCategory> categories) =>
         categories.Any(c => (c.Tags ?? []).Any(t => Same(t.Text, text)));
+
+    /// <summary>A tag with its category as text that is read as that: by the category's ID where its name would make the text of another tag.</summary>
+    internal static string WithCategory(TagCategory category, string text, IReadOnlyList<TagCategory> categories) =>
+        category.Text is string name && !IsListed($"{name}: {text}", categories) ? $"{name}: {text}" : $"{category.Id}: {text}";
 
     private static string CategoryId(string given, string paramName, IReadOnlyList<TagCategory> categories) =>
         FindCategory(given, categories)?.Id

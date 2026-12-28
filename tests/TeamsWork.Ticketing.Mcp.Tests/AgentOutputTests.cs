@@ -166,7 +166,7 @@ public sealed class AgentOutputTests
 
         Assert.True(error, text);
         Assert.Contains("before the lookups for this batch", text, StringComparison.Ordinal);
-        Assert.InRange(host.Requests.Count, 1, 6);
+        Assert.Equal(5, host.Requests.Count);   // an even part of the 100 rows is one search each
     }
 
     [Fact]
@@ -180,6 +180,42 @@ public sealed class AgentOutputTests
         JsonElement result = JsonDocument.Parse(text).RootElement;
         Assert.Equal([4000, 20], result.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("ticketNo").GetInt32()));
         Assert.Contains("no ticket number 1500", Assert.Single(result.GetProperty("errors").EnumerateArray()).GetProperty("error").GetString(), StringComparison.Ordinal);
+    }
+
+    // Only a number that has to be looked up takes part of what the lookups may read.
+    [Fact]
+    public async Task Tickets_that_need_no_lookup_leave_it_all_to_the_one_that_does()
+    {
+        int[] pages = await PagesAsync($$"""{"tickets":["4000","{{Id(1)}}","{{Id(2)}}","{{Id(3)}}","{{Id(4)}}"],"activities":0}""");
+        int[] alone = await PagesAsync("""{"ticket":"4000","activities":0}""");
+
+        Assert.NotEmpty(pages);
+        Assert.Equal(alone, pages);
+
+        // The sizes of the pages read by number: this desk's search finds nothing.
+        static async Task<int[]> PagesAsync(string arguments)
+        {
+            var sizes = new ConcurrentQueue<int>();
+            await using ToolHost host = await ToolHost.StartAsync(r =>
+            {
+                if (!r.RequestUri!.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal))
+                {
+                    return DeskOf(r, 5000, deleted: 0);
+                }
+
+                Dictionary<string, string> query = TestFactory.Query(r.RequestUri);
+                if (query.ContainsKey("search"))
+                {
+                    return ToolHost.Ok("""{"items":[],"itemCount":0}""");
+                }
+
+                sizes.Enqueue(int.Parse(query["limit"], System.Globalization.CultureInfo.InvariantCulture));
+                return DeskOf(r, 5000, deleted: 0);
+            });
+            (bool error, string text) = await host.CallAsync("get_ticket_brief", arguments);
+            Assert.False(error, text);
+            return [.. sizes];
+        }
     }
 
     // A failed read of the settings isn't cached, so tickets read one by one would each repeat it.
@@ -225,8 +261,10 @@ public sealed class AgentOutputTests
         Assert.Equal(expected < 5, result.TryGetProperty("hint", out JsonElement hint) && hint.GetString()!.StartsWith("Time ran out", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public async Task An_api_too_slow_to_read_any_ticket_is_a_failed_call()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_api_too_slow_to_read_any_ticket_is_a_failed_call(bool oneIsMissing)
     {
         var clock = new Clock();
         var handler = new FakeHttpHandler();
@@ -237,13 +275,18 @@ public sealed class AgentOutputTests
                 clock.Advance(TimeSpan.FromSeconds(12));
                 return ToolHost.Ok($$"""{"items":[{"id":"{{Id(n)}}","ticketNo":{{n}}}]}""");
             });
+            if (oneIsMissing && n == 1)
+            {
+                handler.Enqueue(HttpStatusCode.OK, """{"items":[{"id":"66666666-6666-6666-6666-000000000009","ticketNo":9}]}""");   // the newest is 9, so there is no 10
+            }
         }
 
         (TicketingClient client, InstanceCache cache, var options) = NewToolsTests.Build(handler);
         McpException ex = await Assert.ThrowsAsync<McpException>(() => new LookupTools(client, cache, options, clock).GetTicketBrief(
-            tickets: ["1", "2", "3"], activities: 0, cancellationToken: TestContext.Current.CancellationToken));
+            tickets: [oneIsMissing ? "10" : "1", "2", "3"], activities: 0, cancellationToken: TestContext.Current.CancellationToken));
 
         Assert.Contains("too slowly", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(oneIsMissing, ex.Message.Contains("no ticket number 10", StringComparison.Ordinal));
     }
 
     private sealed class Clock : TimeProvider

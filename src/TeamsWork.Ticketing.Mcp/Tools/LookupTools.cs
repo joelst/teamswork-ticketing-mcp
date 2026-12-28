@@ -121,13 +121,16 @@ public sealed class LookupTools
         var failed = new Exception?[given.Count];
         long started = _time.GetTimestamp();
 
-        // Numbers one after another. Together they may read what one lookup may, and each gets an even part of what is left:
-        // one that isn't there can take all it is given.
+        // Numbers one after another. Together they may read what one lookup may, and each that needs one gets an even part of
+        // what is left: one that isn't there can take all it is given.
+        bool NeedsLookup(string reference) =>
+            !Guid.TryParse(reference, out _) && !(TicketRefs.BareNumber(reference) is int number && _cache.Numbers.TryGet(number, out _));
+
         var ids = new Guid?[given.Count];
         int rows = _options.MaxScanTickets;
         for (int i = 0; i < given.Count && !Stop(); i++)
         {
-            int part = rows / (given.Count - i);
+            int part = rows / Math.Max(1, given.Skip(i).Count(NeedsLookup));
             var budget = new TicketRefs.LookupBudget(part);
             await TryAsync(i, async () => ids[i] = await new TicketRefs(_client, _cache, _options, budget).ResolveAsync(given[i], timezoneOffset, cancellationToken, "tickets"));
             rows -= part - budget.Left;
@@ -154,13 +157,11 @@ public sealed class LookupTools
         {
             // The API's failure, if there was one, is what the log should say.
             List<Exception> errors = failed.OfType<Exception>().ToList();
-            if (errors.Count == 0)
-            {
-                throw new McpException("The Ticketing API is answering too slowly to read these tickets together. Read them one at a time, or try again in a minute.");
-            }
-
+            bool late = failed.Any(e => e is null) && Stop() && !failed.Any(IsQuota);
             throw new McpException(
-                string.Join(" ", errors.Select(e => e.Message).Distinct(StringComparer.Ordinal)),
+                string.Join(" ", errors.Select(e => e.Message).Distinct(StringComparer.Ordinal).Concat(late
+                    ? ["The Ticketing API is answering too slowly to read these tickets together. Read them one at a time, or try again in a minute."]
+                    : [])),
                 errors.Select(e => e as TicketingApiException ?? e.InnerException as TicketingApiException).FirstOrDefault(e => e is not null));
         }
 

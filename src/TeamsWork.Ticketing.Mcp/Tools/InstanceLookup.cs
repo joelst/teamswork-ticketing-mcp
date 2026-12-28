@@ -62,6 +62,11 @@ internal sealed partial class InstanceLookup
         }
 
         IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken);
+        if (tags.Any(t => IsUnlistedText(t, categories)))
+        {
+            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken);
+        }
+
         try
         {
             return tags.Select((t, i) => MatchTag(t, i, categories, paramName)).ToList();
@@ -102,9 +107,8 @@ internal sealed partial class InstanceLookup
     public async Task<IReadOnlyList<TagCategory>> TagCategoriesAsync(IReadOnlyList<TagRef> remove)
     {
         IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken, includeDeleted: true);
-        bool missing = remove.Any(r => string.IsNullOrWhiteSpace(r.TagCategoryId)
-            ? r.Text is string text && !TagEdits.IsListed(text, categories) && Qualified(text.Trim(), categories) is null
-            : TagEdits.FindCategory(r.TagCategoryId.Trim(), categories) is null);
+        bool missing = remove.Any(r => IsUnlistedText(r, categories) ||
+            (!string.IsNullOrWhiteSpace(r.TagCategoryId) && TagEdits.FindCategory(r.TagCategoryId.Trim(), categories) is null));
         if (missing)
         {
             categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken, includeDeleted: true);
@@ -112,6 +116,13 @@ internal sealed partial class InstanceLookup
 
         return categories.OrderBy(c => c.Deleted == true).ToList();
     }
+
+    /// <summary>
+    /// A tag given by a text that isn't one in these categories. It may be a category and a tag, but only if no tag has that
+    /// very text, so the list is read again before it is taken for one (the cache keeps that to once in 30 seconds).
+    /// </summary>
+    private static bool IsUnlistedText(TagRef tag, IReadOnlyList<TagCategory> categories) =>
+        string.IsNullOrWhiteSpace(tag.TagCategoryId) && tag.Text is string text && !TagEdits.IsListed(text, categories);
 
     internal static McpException TagMiss(string message) => Miss(message);
 
@@ -286,7 +297,9 @@ internal sealed partial class InstanceLookup
                 throw Mismatch($"'{paramName}': {email} is {listed.Name} in the assignee list, not '{name}'. Give the email alone if that is who you mean.");
             }
 
-            if (people.Find(p => Same(p.Name, name)) is { } namesake)
+            // However it is spelled on screen, or by the part of it that would find them, as when the name is given alone.
+            IReadOnlySet<string> skeletons = NameSkeletons(name);
+            if (people.Find(p => StartsAWord(p.Name!, name) || NameSkeletons(p.Name).Overlaps(skeletons)) is { } namesake)
             {
                 throw Mismatch($"'{paramName}': {namesake.Name} is {namesake.Email} in the assignee list, not '{email}'. Give just the name, or just the email, of who you mean.");
             }
@@ -443,7 +456,7 @@ internal sealed partial class InstanceLookup
                 0 => throw Miss($"'{paramName}[{index}].text' '{text}' isn't a tag in any category. list_tag_categories lists them."),
                 _ => throw new McpException(
                     $"'{paramName}[{index}].text' '{text}' is a tag in more than one category ({string.Join(", ", owners.Select(c => c.Text ?? c.Id))}); " +
-                    $"write it with the category you mean, as in '{owners[0].Text ?? owners[0].Id}: {text}'."),
+                    $"write it with the category you mean, as in '{TagEdits.WithCategory(owners[0], text, categories)}'."),
             };
         }
 

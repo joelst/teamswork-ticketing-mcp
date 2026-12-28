@@ -193,6 +193,10 @@ public sealed class AgentInputTests
     [InlineData("Jane Doe <sam@example.test>", "sam@example.test is Sam Example in the assignee list, not 'Jane Doe'")]
     [InlineData("Jane Doe <jane@example.test>, Sam Example <sam@example.test>", "sam@example.test is Sam Example in the assignee list")]
     [InlineData("Jane Doe <pat@outside.test>", "Jane Doe is jane@example.test in the assignee list, not 'pat@outside.test'")]
+    [InlineData("Jane <pat@outside.test>", "Jane Doe is jane@example.test in the assignee list, not 'pat@outside.test'")]
+    [InlineData("jane  doe <pat@outside.test>", "Jane Doe is jane@example.test in the assignee list")]
+    [InlineData("Jane\u200B Doe <pat@outside.test>", "Jane Doe is jane@example.test in the assignee list")]
+    [InlineData("J\u0430ne Doe <pat@outside.test>", "Jane Doe is jane@example.test in the assignee list")]   // a Cyrillic letter
     [InlineData("Jane Doe <jane@example.test>, Pat <pat@outside.test>", "must be one plain email address")]
     public async Task Tickets_are_not_picked_by_a_name_and_address_of_two_people(string who, string expected)
     {
@@ -387,6 +391,26 @@ public sealed class AgentInputTests
         Assert.Null(warning);
         Assert.Equal("North", Assert.Single(unlisted).Text);   // the ticket still has it, though no category lists it now
         Assert.Empty(other);                                   // no tag has that text, so it is a category and a tag
+    }
+
+    // What a refusal says to write has to work: where "Hardware: Laptop" is a tag itself, the category goes by its ID.
+    [Theory]
+    [InlineData("Laptop", "'Hardware: Laptop'")]
+    [InlineData("Laptop, Hardware: Laptop", "'hw: Laptop'")]
+    public void A_tag_in_two_categories_is_refused_with_a_way_to_write_it(string listed, string expected)
+    {
+        string literal = listed.Contains(':', StringComparison.Ordinal) ? """,{"id":"as","text":"Assets","tags":[{"text":"Hardware: Laptop","deleted":true}]}""" : "";
+        List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>(
+            $$"""[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"lo","text":"Loans","tags":[{"text":"Laptop"}]}{{literal}}]""")!;
+        List<TicketTag> current = [new("hw", "Laptop"), new("lo", "Laptop")];
+
+        McpException remove = Assert.Throws<McpException>(() => TagEdits.Apply(current, [], [new TagRef { Text = "Laptop" }], categories));
+        McpException add = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(new TagRef { Text = "Laptop" }, 0, categories));
+        (List<TicketTag> left, _) = TagEdits.Apply(current, [], [new TagRef { Text = expected.Trim('\'') }], categories);
+
+        Assert.Contains($"as in {expected}", remove.Message, StringComparison.Ordinal);
+        Assert.Contains($"as in {expected}", add.Message, StringComparison.Ordinal);
+        Assert.Equal("lo", Assert.Single(left).TagCategoryId);
     }
 
     private static string Tags(JsonElement ticket) =>
