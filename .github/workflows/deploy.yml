@@ -222,13 +222,44 @@ jobs:
             US | EU | AUS) ;;
             *) echo "::error::TAAS_TICKETING_REGION must be US, EU or AUS."; bad=1 ;;
           esac
-          if ! [[ "$TAAS_NAME_PREFIX" =~ ^([a-z0-9]{3,12})?$ ]]; then
-            echo "::error::TAAS_NAME_PREFIX must be 3 to 12 lowercase letters or digits."; bad=1
+          if ! [[ "$TAAS_NAME_PREFIX" =~ ^([a-z][a-z0-9]{2,11})?$ ]]; then
+            echo "::error::TAAS_NAME_PREFIX must be 3 to 12 lowercase letters or digits, starting with a letter."; bad=1
           fi
           if ! [[ "$TAAS_ENVIRONMENT" =~ ^([a-z0-9]{2,8})?$ ]]; then
             echo "::error::TAAS_ENVIRONMENT must be 2 to 8 lowercase letters or digits."; bad=1
           fi
           if ! [[ "$TAAS_MIN_REPLICAS" =~ ^[01]?$ ]]; then echo "::error::TAAS_MIN_REPLICAS must be 0 or 1."; bad=1; fi
+
+          # The server checks the rest when it starts, which is after everything in Azure has been changed.
+          guid='[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}'
+          zeros=00000000-0000-0000-0000-000000000000
+          if ! [[ "$TAAS_ENTRA_CLIENT_ID" =~ ^($guid)?$ ]]; then
+            echo "::error::TAAS_ENTRA_CLIENT_ID must be the app's application ID (a GUID)."; bad=1
+          fi
+          for name in TAAS_ACCEPTED_CLIENT_APPLICATION_IDS TAAS_BLOCKED_CLIENT_APPLICATION_IDS; do
+            if ! [[ "${!name}," =~ ^([[:space:]]*($guid)?[[:space:]]*,)+$ ]] || [[ "${!name}" == *"$zeros"* ]]; then
+              echo "::error::$name must be application IDs (GUIDs), separated by commas."; bad=1
+            fi
+          done
+          url='https?://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*(:([1-9][0-9]{0,3}|[1-5][0-9]{4}))?(/[^[:space:]?#]*)?'
+          if ! [[ "$TAAS_PUBLIC_BASE_URL" =~ ^($url)?$ ]]; then
+            echo "::error::TAAS_PUBLIC_BASE_URL must be a whole address, such as https://mcp.contoso.com."; bad=1
+          fi
+          # By region and city: the server's image has no zones by their older names, such as US/Central.
+          zone='UTC|(Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Etc|Europe|Indian|Pacific)/[A-Za-z0-9_+/-]+'
+          if ! [[ "$TAAS_DEFAULT_TIME_ZONE_ID" =~ ^($zone)?$ ]] ||
+             { [ -n "$TAAS_DEFAULT_TIME_ZONE_ID" ] && [ ! -f "/usr/share/zoneinfo/$TAAS_DEFAULT_TIME_ZONE_ID" ]; }; then
+            echo "::error::TAAS_DEFAULT_TIME_ZONE_ID must be a time zone such as America/Chicago."; bad=1
+          fi
+          id=$TAAS_SERVICE_ACCOUNT_ID email=$TAAS_SERVICE_ACCOUNT_EMAIL
+          if [ -n "$id$TAAS_SERVICE_ACCOUNT_NAME$email" ]; then
+            label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+            address="[A-Za-z0-9_%+'-]+(\\.[A-Za-z0-9_%+'-]+)*@($label\\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+            if [ -z "$TAAS_SERVICE_ACCOUNT_NAME" ] || ! [[ "$email" =~ ^$address$ ]] ||
+               { ! [[ "$id" =~ ^$guid$ && "$id" != "$zeros" ]] && [ "${id,,}" != "${email,,}" ]; }; then
+              echo "::error::Set all of TAAS_SERVICE_ACCOUNT_ID (the account's Entra object ID), _NAME and _EMAIL (one plain address), or none."; bad=1
+            fi
+          fi
           exit "$bad"
       - name: Check TAAS_EXTERNAL_EMAIL_DOMAINS
         shell: pwsh

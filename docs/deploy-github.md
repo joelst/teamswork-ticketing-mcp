@@ -120,17 +120,17 @@ while it runs or waits for an approval. A variable set on the environment always
 | `AZURE_RESOURCE_GROUP` | **Required.** An existing resource group. Its region is where everything goes | `ResourceGroup`, `Location` |
 | `TAAS_ENTRA_CLIENT_ID` | **Required.** Application ID of the server's own app registration, `taas-mcp-server` unless you named it otherwise (step 2) | `EntraClientId` |
 | `TAAS_EXTERNAL_EMAIL_DOMAINS` | **Required.** Email domains allowed for people outside the assignee list, such as `contoso.com`, or `*` for any | `ExternalEmailDomains` |
-| `TAAS_NAME_PREFIX` | Start of the resource names, 3 to 12 lowercase letters or digits. Default: `taasmcp` | `NamePrefix` |
+| `TAAS_NAME_PREFIX` | Start of the resource names, 3 to 12 lowercase letters or digits, starting with a letter. Default: `taasmcp` | `NamePrefix` |
 | `TAAS_ENVIRONMENT` | Next part of the resource names, 2 to 8 lowercase letters or digits. Default: `prod` | `EnvironmentName` (default `test`) |
 | `TAAS_TICKETING_REGION` | The help desk's region at the vendor: `US`, `EU` or `AUS`. Default: `US` | `TicketingRegion` |
-| `TAAS_DEFAULT_TIME_ZONE_ID` | Default: `America/Chicago` | `DefaultTimeZoneId` |
+| `TAAS_DEFAULT_TIME_ZONE_ID` | Time zone by region and city, such as `Europe/Berlin`. Default: `America/Chicago` | `DefaultTimeZoneId` |
 | `TAAS_MIN_REPLICAS` | `1` keeps the server running, at a cost; `0` lets it stop when idle. Default: `0` | `MinReplicas` |
-| `TAAS_PUBLIC_BASE_URL` | Your own domain, if the server has one. A deployment can [remove a domain](#if-the-server-is-already-deployed) bound to the app | |
-| `TAAS_SERVICE_ACCOUNT_ID` | Who changes by callers without a signed-in person are attributed to: Entra object ID | `ServiceAccountId` |
+| `TAAS_PUBLIC_BASE_URL` | The server's address at your own domain, if it has one, such as `https://mcp.contoso.com`. A deployment can [remove a domain](#if-the-server-is-already-deployed) bound to the app | |
+| `TAAS_SERVICE_ACCOUNT_ID` | Who changes by callers without a signed-in person are attributed to: Entra object ID. Set all three of these or none | `ServiceAccountId` |
 | `TAAS_SERVICE_ACCOUNT_NAME` | The same account's name | `ServiceAccountName` |
 | `TAAS_SERVICE_ACCOUNT_EMAIL` | The same account's email | `ServiceAccountEmail` |
-| `TAAS_ACCEPTED_CLIENT_APPLICATION_IDS` | Client apps that may call the server, separated by commas. Default: any | |
-| `TAAS_BLOCKED_CLIENT_APPLICATION_IDS` | Client apps that may not | |
+| `TAAS_ACCEPTED_CLIENT_APPLICATION_IDS` | Application IDs of the client apps that may call the server, separated by commas. Default: any | |
+| `TAAS_BLOCKED_CLIENT_APPLICATION_IDS` | Those of client apps that may not | |
 
 One variable on the repository:
 

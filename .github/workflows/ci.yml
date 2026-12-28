@@ -85,6 +85,9 @@ jobs:
       - name: Deploy workflow
         shell: pwsh
         run: ./scripts/tests/Test-DeployWorkflow.ps1
+      # The settings it takes, on values that Azure or the server would refuse only after resources have been changed.
+      - name: Deploy workflow settings
+        run: bash scripts/tests/test-deploy-settings.sh
       # The tenant settings file the deployment scripts read their values from.
       - name: Tenant settings file
         shell: pwsh
