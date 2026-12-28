@@ -41,7 +41,8 @@ public sealed class TicketTools
     [McpServerTool(Name = "list_tickets", Title = "List tickets", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description(
         "Search and list tickets, newest first by default, with filters, sorting and paging. Rows are summaries; 'select' adds " +
-        "fields such as description, and get_ticket_brief has everything. For someone's queue use get_queue.")]
+        "fields such as description, and get_ticket_brief has everything. Can't filter by person: for anyone's tickets, the team's or " +
+        "the unassigned ones, call get_queue instead of paging through this.")]
     public Task<string> ListTickets(
         [Description("Full-text search across ticket content.")] string? search = null,
         [Description("Exact ticket title.")] string? title = null,
@@ -83,8 +84,12 @@ public sealed class TicketTools
             }
 
             string? extra = ToolValidation.OptionalSelect(select);
-            StateFilter? filter = (state ?? olderName) is string wanted ? await StateFilterAsync(wanted, timezoneOffset, cancellationToken) : null;
-            if (differ && !string.Equals(filter?.StatusId, (await StateFilterAsync(olderName!, timezoneOffset, cancellationToken)).StatusId, StringComparison.OrdinalIgnoreCase))
+
+            // The settings (cached) name states and custom fields. Read when first needed and at most once, even if they can't be
+            // read, as a failure isn't cached.
+            var settings = new Lazy<Task<Instance?>>(() => WorkflowStatus.InstanceAsync(_cache, _client, timezoneOffset, cancellationToken));
+            StateFilter? filter = (state ?? olderName) is string wanted ? StateFilterFor(wanted, (await settings.Value)?.Workflows) : null;
+            if (differ && !string.Equals(filter?.StatusId, StateFilterFor(olderName!, (await settings.Value)?.Workflows).StatusId, StringComparison.OrdinalIgnoreCase))
             {
                 throw new McpException("'status' and 'statusId' name different states; pass only 'status'.");
             }
@@ -119,8 +124,9 @@ public sealed class TicketTools
                 isResolved is null ? filter?.Hint : null,
                 r.ContinuationToken is null ? null : "More results are available: call again with the same filters and this continuationToken.",
             }.OfType<string>());
-            JsonElement? workflows = await WorkflowStatus.WorkflowsForLabelsAsync(items, _cache, _client, timezoneOffset, cancellationToken);
-            List<JsonObject> rows = items.Select(t => TicketViews.Row(t, content: extra is not null, workflows)).ToList();
+            JsonElement? workflows = WorkflowStatus.NeedLabels(items) ? (await settings.Value)?.Workflows : null;
+            Instance? instance = items.Any(t => t.CustomFields is { ValueKind: JsonValueKind.Object }) ? await settings.Value : null;
+            List<JsonObject> rows = items.Select(t => TicketViews.Row(t, content: extra is not null, workflows, instance: instance)).ToList();
             return new PageResult<JsonObject>(rows, rows.Count, r.ItemCount, r.ContinuationToken, hint.Length > 0 ? hint : null);
         });
     }
@@ -133,12 +139,12 @@ public sealed class TicketTools
         [Description("Short ticket title.")] string title,
         [Description("Plain-text description. Use descriptionHtml instead for formatting.")] string? description = null,
         [Description("HTML description, used when 'description' isn't given. Script, forms, images and styles are removed; link a screenshot with add_ticket_link_attachments.")] string? descriptionHtml = null,
-        [Description("Who raised it (default: the caller). An email or name from the assignee list is enough; for anyone else pass id, name and email. For the email-to-ticket flow, put their email in all three.")] UserRef? requestor = null,
+        [Description("Who raised it (default: the caller): email or name alone for someone in the assignee list; id, name and email for anyone else. For the email-to-ticket flow, put their email in all three.")] UserRef? requestor = null,
         [Description("Assignee: an email or name from the assignee list.")] UserRef? assignee = null,
         [Description("Low, Medium, Important, or Urgent.")] string? priority = null,
         [Description("Due date, YYYY-MM-DD.")] string? expectedDate = null,
-        [Description("Tags to apply.")] IReadOnlyList<TagRef>? tags = null,
-        [Description("Custom field values keyed by field ID or title (get_instance section 'customFields'): text or YYYY-MM-DD string, toggle boolean, list option keys or texts, people as {id,name,email} or an email.")] Dictionary<string, JsonElement>? customFields = null,
+        [Description("Tags to apply, by text.")] IReadOnlyList<TagRef>? tags = null,
+        [Description("Custom field values keyed by field ID or title (get_instance section 'customFields'): text or YYYY-MM-DD string, toggle boolean, list option keys or texts, people as an email, a name or {id,name,email}.")] Dictionary<string, JsonElement>? customFields = null,
         [Description(DateFilterText.TimezoneOffset)] int? timezoneOffset = null,
         CancellationToken cancellationToken = default)
     {
@@ -226,6 +232,7 @@ public sealed class TicketTools
                 ["priority"] = TicketViews.Priority(created.Priority),
                 ["requestor"] = people.GetValueOrDefault("requestor"),
                 ["assignee"] = people.GetValueOrDefault("assignee"),
+                ["customFields"] = TicketViews.CustomFieldsSet(customFields, write.CustomFields),
             }, warning: notes.Length > 0 ? notes : null);
         });
     }
@@ -239,7 +246,7 @@ public sealed class TicketTools
         [Description("New title.")] string? title = null,
         [Description("New plain-text description.")] string? description = null,
         [Description("New HTML description, used when 'description' isn't given. Script, forms, images and styles are removed.")] string? descriptionHtml = null,
-        [Description("New requestor: an email or name from the assignee list, or id, name and email for anyone else.")] UserRef? requestor = null,
+        [Description("New requestor: email or name alone for someone in the assignee list; id, name and email for anyone else.")] UserRef? requestor = null,
         [Description("New assignee: an email or name from the assignee list.")] UserRef? assignee = null,
         [Description("Low, Medium, Important, or Urgent.")] string? priority = null,
         [Description("New due date, YYYY-MM-DD.")] string? expectedDate = null,
@@ -275,11 +282,12 @@ public sealed class TicketTools
             {
                 // The API replaces the whole list, so the ticket's tags are read and changed here. Another change made
                 // between the read and the write would be overwritten, as with any update of the whole list.
-                List<TicketTag> toAdd = await lookup.TagsAsync(addTags, "addTags") ?? [];
+                List<TicketTag> toAdd = await lookup.TagsAsync(addTags, "addTags", removeTags) ?? [];
                 Ticket existing = await _client.GetTicketAsync(id, includeHtml: false, timezoneOffset, cancellationToken);
                 _cache.Seen(existing);
+                IReadOnlyList<TagCategory> categories = await lookup.TagCategoriesAsync(removeTags ?? []);
                 List<TicketTag> current = await lookup.CurrentTagsAsync(existing.Tags);
-                (newTags, tagWarning) = TagEdits.Apply(current, toAdd, removeTags ?? [], await lookup.TagCategoriesAsync(removeTags ?? []));
+                (newTags, tagWarning) = TagEdits.Apply(current, toAdd, removeTags ?? [], categories);
             }
 
             var write = new TicketWrite
@@ -306,7 +314,7 @@ public sealed class TicketTools
             (Dictionary<string, object?> changed, string? differs) = TicketViews.Confirm(updated, write);
             changed["description"] = write.Description is not null || write.DescriptionHtml is not null ? "updated" : null;
             changed["tags"] = TicketViews.TagList(write.Tags);
-            changed["customFields"] = customFields is { Count: > 0 } ? customFields.Keys.ToList() : null;
+            changed["customFields"] = TicketViews.CustomFieldsSet(customFields, write.CustomFields);
             string? warning = string.Join(" ", new[] { tagWarning, differs }.OfType<string>());
             return TicketViews.Ack(updated, actor, changed, warning: warning.Length > 0 ? warning : null);
         });
@@ -389,8 +397,7 @@ public sealed class TicketTools
             ActingUser actor = await _actingUser.GetActingUserAsync(cancellationToken);
             Guid id = await Refs.ResolveAsync(ticket, timezoneOffset, cancellationToken);
 
-            UserRef person = who.Contains('@', StringComparison.Ordinal) ? new UserRef(Email: who) : new UserRef(Name: who);
-            TicketUser? resolved = await new InstanceLookup(_client, _cache, timezoneOffset, cancellationToken, _options.ExternalEmailDomainSet()).PersonAsync(person, "assignee", assigneeOnly: true);
+            TicketUser? resolved = await new InstanceLookup(_client, _cache, timezoneOffset, cancellationToken, _options.ExternalEmailDomainSet()).PersonAsync(UserRef.Parse(who), "assignee", assigneeOnly: true);
 
             Ticket updated = await _client.UpdateTicketAsync(id, new TicketWrite { Assignee = resolved }, actor.ToTicketUser(), includeHtml: false, timezoneOffset, cancellationToken);
             _cache.Seen(updated);
@@ -408,10 +415,8 @@ public sealed class TicketTools
     /// The statusId to send for a state named by label or ID. The instance's custom states let a label be turned into
     /// its ID and a typo be refused rather than quietly match nothing; if they can't be read, the value goes as given.
     /// </summary>
-    private async Task<StateFilter> StateFilterAsync(string state, int? timezoneOffset, CancellationToken cancellationToken)
+    private static StateFilter StateFilterFor(string state, JsonElement? workflows)
     {
-        JsonElement? workflows = await WorkflowStatus.InstanceWorkflowsAsync(_cache, _client, timezoneOffset, cancellationToken);
-
         string id = WorkflowStatus.ResolveFilter(state, workflows, "status");
         // Names may carry an ID ("Open (ID s2)"), so the chosen state is left out by its ID as well as by its name.
         List<string> others = WorkflowStatus.StateNames(workflows)

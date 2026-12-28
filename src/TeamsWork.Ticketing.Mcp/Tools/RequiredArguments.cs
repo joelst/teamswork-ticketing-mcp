@@ -32,6 +32,14 @@ internal static class RequiredArguments
     internal static string? Missing(Tool tool, IDictionary<string, JsonElement>? arguments)
     {
         JsonElement schema = tool.InputSchema;
+
+        // Not in the schema, which can't say "one of the two" in a form every client reads.
+        bool Sent(string name) => arguments is not null && arguments.TryGetValue(name, out JsonElement sent) && sent.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined);
+        if (tool.Name == "get_ticket_brief" && !Sent("ticket") && !(Sent("tickets") && !(arguments!["tickets"] is { ValueKind: JsonValueKind.Array } list && list.GetArrayLength() == 0)))
+        {
+            return Needs(tool, "ticket", schema, arguments);
+        }
+
         if (schema.ValueKind != JsonValueKind.Object || !schema.TryGetProperty("required", out JsonElement required) ||
             required.ValueKind != JsonValueKind.Array)
         {
@@ -41,24 +49,26 @@ internal static class RequiredArguments
         foreach (JsonElement entry in required.EnumerateArray())
         {
             string? name = entry.GetString();
-            if (name is null ||
-                (arguments is not null && arguments.TryGetValue(name, out JsonElement value) && value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)))
+            if (name is not null && !Sent(name))
             {
-                continue;
+                return Needs(tool, name, schema, arguments);
             }
-
-            string described = schema.TryGetProperty("properties", out JsonElement properties) &&
-                               properties.TryGetProperty(name, out JsonElement property) &&
-                               property.TryGetProperty("description", out JsonElement description) &&
-                               description.GetString() is { Length: > 0 } text
-                ? $" ({text.TrimEnd('.')})"
-                : "";
-            string sent = arguments is { Count: > 0 }
-                ? $" The call sent {string.Join(", ", arguments.Keys.Order(StringComparer.Ordinal))}."
-                : " The call sent no arguments.";
-            return $"{tool.Name} needs '{name}'{described}.{sent} Call it again with '{name}'.";
         }
 
         return null;
+    }
+
+    private static string Needs(Tool tool, string name, JsonElement schema, IDictionary<string, JsonElement>? arguments)
+    {
+        string described = schema.TryGetProperty("properties", out JsonElement properties) &&
+                           properties.TryGetProperty(name, out JsonElement property) &&
+                           property.TryGetProperty("description", out JsonElement description) &&
+                           description.GetString() is { Length: > 0 } text
+            ? $" ({text.TrimEnd('.')})"
+            : "";
+        string sent = arguments is { Count: > 0 }
+            ? $" The call sent {string.Join(", ", arguments.Keys.Order(StringComparer.Ordinal))}."
+            : " The call sent no arguments.";
+        return $"{tool.Name} needs '{name}'{described}.{sent} Call it again with '{name}'.";
     }
 }

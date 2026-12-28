@@ -3,169 +3,89 @@
     {
       "name": "list_tickets",
       "title": "List tickets",
-      "description": "Search and list tickets, newest first by default, with filters, sorting and paging. Rows are summaries; 'select' adds fields such as description, and get_ticket_brief has everything. For someone's queue use get_queue.",
+      "description": "Search and list tickets, newest first by default, with filters, sorting and paging. Rows are summaries; 'select' adds fields such as description, and get_ticket_brief has everything. Can't filter by person: for anyone's tickets, the team's or the unassigned ones, call get_queue instead of paging through this.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "search": {
             "description": "Full-text search across ticket content.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "title": {
             "description": "Exact ticket title.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "status": {
             "description": "Only tickets in exactly this workflow state (Open, In Progress, Reopened, Resolved, Closed, or a custom state's label or ID). For every open or every closed ticket, use isResolved instead.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "statusId": {
             "description": "Older name for 'status'.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "isResolved": {
             "description": "true: only resolved tickets; false: only unresolved (any open state).",
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "default": null
+            "type": "boolean"
           },
           "priority": {
             "description": "Low, Medium, Important, or Urgent.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "tags": {
             "description": "Comma-separated tagCategoryId_tagText (IDs from list_tag_categories).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "orderBy": {
             "description": "Sort by: status, ticketNo, title, requestorName, requestorEmail, assigneeName, assigneeEmail, expectedDate, priority, createdDateTime, or lastInteraction.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "order": {
             "description": "ASC or DESC (default DESC).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "select": {
             "description": "Fields to add to each row, comma-separated: description, customFields, resolution, lastResolutionComment, createdBy, lastUpdatedBy, firstResponseOn, firstResolutionOn, lastResolutionOn, isFrtEscalated, isRtEscalated.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "createdAfter": {
             "description": "Created on or after this day (YYYY-MM-DD).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "createdBefore": {
             "description": "Created before this day (YYYY-MM-DD). For one day: createdAfter=D, createdBefore=D+1.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "expectedDateAfter": {
             "description": "Due on or after this date (YYYY-MM-DD).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "expectedDateBefore": {
             "description": "Due before this date (YYYY-MM-DD).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "lastUpdateAfter": {
             "description": "Last updated on or after this day (YYYY-MM-DD).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "lastUpdateBefore": {
             "description": "Last updated before this day (YYYY-MM-DD).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "limit": {
             "description": "Page size (default 20, max 100).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           },
           "offset": {
             "description": "Zero-based start for offset paging; ignored with continuationToken.",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           },
           "continuationToken": {
             "description": "From the previous page, to get the next.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         }
       },
@@ -189,152 +109,53 @@
           },
           "description": {
             "description": "Plain-text description. Use descriptionHtml instead for formatting.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "descriptionHtml": {
             "description": "HTML description, used when 'description' isn't given. Script, forms, images and styles are removed; link a screenshot with add_ticket_link_attachments.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "requestor": {
-            "description": "Who raised it (default: the caller). An email or name from the assignee list is enough; for anyone else pass id, name and email. For the email-to-ticket flow, put their email in all three.",
-            "type": [
-              "object",
-              "null"
-            ],
+            "description": "Who raised it (default: the caller): email or name alone for someone in the assignee list; id, name and email for anyone else. For the email-to-ticket flow, put their email in all three.",
+            "type": "object",
             "properties": {
               "id": {
-                "description": "Microsoft Entra object ID of the person. Only needed, with name and email, for someone outside the get_instance assignee list. For email-to-ticket requestors, use the email address in all three fields.",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
+                "type": "string"
               },
               "name": {
-                "description": "Display name. On its own, it is looked up in the assignee list (a unique partial match is enough).",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
+                "type": "string"
               },
               "email": {
-                "description": "Email address. On its own, it is looked up in the assignee list.",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
+                "type": "string"
               }
-            },
-            "default": null
+            }
           },
           "assignee": {
             "description": "Assignee: an email or name from the assignee list.",
-            "type": [
-              "object",
-              "null"
-            ],
-            "properties": {
-              "id": {
-                "description": "Microsoft Entra object ID of the person. Only needed, with name and email, for someone outside the get_instance assignee list. For email-to-ticket requestors, use the email address in all three fields.",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
-              },
-              "name": {
-                "description": "Display name. On its own, it is looked up in the assignee list (a unique partial match is enough).",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
-              },
-              "email": {
-                "description": "Email address. On its own, it is looked up in the assignee list.",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
-              }
-            },
-            "default": null
+            "type": "string"
           },
           "priority": {
             "description": "Low, Medium, Important, or Urgent.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "expectedDate": {
             "description": "Due date, YYYY-MM-DD.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "tags": {
-            "description": "Tags to apply.",
-            "type": [
-              "array",
-              "null"
-            ],
+            "description": "Tags to apply, by text.",
+            "type": "array",
             "items": {
-              "type": [
-                "object",
-                "null"
-              ],
-              "properties": {
-                "tagCategoryId": {
-                  "description": "ID or name of the tag category (from list_tag_categories). Can be left out when the tag's text is in one category only.",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "text": {
-                  "description": "Tag text as defined in the category (case doesn't matter).",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "text"
-              ]
-            },
-            "default": null
+              "type": "string"
+            }
           },
           "customFields": {
-            "description": "Custom field values keyed by field ID or title (get_instance section 'customFields'): text or YYYY-MM-DD string, toggle boolean, list option keys or texts, people as {id,name,email} or an email.",
-            "type": [
-              "object",
-              "null"
-            ],
-            "default": null
+            "description": "Custom field values keyed by field ID or title (get_instance section 'customFields'): text or YYYY-MM-DD string, toggle boolean, list option keys or texts, people as an email, a name or {id,name,email}.",
+            "type": "object"
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         },
         "required": [
@@ -362,226 +183,71 @@
           },
           "title": {
             "description": "New title.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "description": {
             "description": "New plain-text description.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "descriptionHtml": {
             "description": "New HTML description, used when 'description' isn't given. Script, forms, images and styles are removed.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "requestor": {
-            "description": "New requestor: an email or name from the assignee list, or id, name and email for anyone else.",
-            "type": [
-              "object",
-              "null"
-            ],
+            "description": "New requestor: email or name alone for someone in the assignee list; id, name and email for anyone else.",
+            "type": "object",
             "properties": {
               "id": {
-                "description": "Microsoft Entra object ID of the person. Only needed, with name and email, for someone outside the get_instance assignee list. For email-to-ticket requestors, use the email address in all three fields.",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
+                "type": "string"
               },
               "name": {
-                "description": "Display name. On its own, it is looked up in the assignee list (a unique partial match is enough).",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
+                "type": "string"
               },
               "email": {
-                "description": "Email address. On its own, it is looked up in the assignee list.",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
+                "type": "string"
               }
-            },
-            "default": null
+            }
           },
           "assignee": {
             "description": "New assignee: an email or name from the assignee list.",
-            "type": [
-              "object",
-              "null"
-            ],
-            "properties": {
-              "id": {
-                "description": "Microsoft Entra object ID of the person. Only needed, with name and email, for someone outside the get_instance assignee list. For email-to-ticket requestors, use the email address in all three fields.",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
-              },
-              "name": {
-                "description": "Display name. On its own, it is looked up in the assignee list (a unique partial match is enough).",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
-              },
-              "email": {
-                "description": "Email address. On its own, it is looked up in the assignee list.",
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "default": null
-              }
-            },
-            "default": null
+            "type": "string"
           },
           "priority": {
             "description": "Low, Medium, Important, or Urgent.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "expectedDate": {
             "description": "New due date, YYYY-MM-DD.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "tags": {
             "description": "The whole new tag list.",
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
-              "type": [
-                "object",
-                "null"
-              ],
-              "properties": {
-                "tagCategoryId": {
-                  "description": "ID or name of the tag category (from list_tag_categories). Can be left out when the tag's text is in one category only.",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "text": {
-                  "description": "Tag text as defined in the category (case doesn't matter).",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "text"
-              ]
-            },
-            "default": null
+              "type": "string"
+            }
           },
           "addTags": {
             "description": "Tags to add, keeping the others.",
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
-              "type": [
-                "object",
-                "null"
-              ],
-              "properties": {
-                "tagCategoryId": {
-                  "description": "ID or name of the tag category (from list_tag_categories). Can be left out when the tag's text is in one category only.",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "text": {
-                  "description": "Tag text as defined in the category (case doesn't matter).",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "text"
-              ]
-            },
-            "default": null
+              "type": "string"
+            }
           },
           "removeTags": {
             "description": "Tags to remove, keeping the others.",
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
-              "type": [
-                "object",
-                "null"
-              ],
-              "properties": {
-                "tagCategoryId": {
-                  "description": "ID or name of the tag category (from list_tag_categories). Can be left out when the tag's text is in one category only.",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "text": {
-                  "description": "Tag text as defined in the category (case doesn't matter).",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "text"
-              ]
-            },
-            "default": null
+              "type": "string"
+            }
           },
           "customFields": {
             "description": "Custom field values keyed by field ID or title, checked against the field definitions.",
-            "type": [
-              "object",
-              "null"
-            ],
-            "default": null
+            "type": "object"
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         },
         "required": [
@@ -613,27 +279,15 @@
           },
           "resolution": {
             "description": "When resolving: fixed, cannotResolve, or cancelled.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "comment": {
             "description": "Comment recorded with the change, which the requestor can see (some steps require one). For a private note, use add_ticket_comment.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         },
         "required": [
@@ -666,11 +320,7 @@
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         },
         "required": [
@@ -689,7 +339,7 @@
     {
       "name": "get_ticket_brief",
       "title": "Get ticket brief",
-      "description": "Everything needed to act on one ticket, in one call: its details, allowedNextStatuses, who it is waiting on (waitingOn, idleDays), its latest activity (quoted email replies removed, long text cut) and attachments. activities=0 returns the details alone, in one request.",
+      "description": "Everything needed to act on a ticket, in one call: its details, allowedNextStatuses, who it is waiting on (waitingOn, idleDays), its latest activity (quoted email replies removed, long text cut) and attachments. To read several tickets, pass up to 5 together in 'tickets' rather than calling this for each. activities=0 returns the details alone, in one request a ticket.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -697,21 +347,20 @@
             "description": "The ticket: its number (2213 or #2213) or its UUID.",
             "type": "string"
           },
+          "tickets": {
+            "description": "Several tickets instead of 'ticket', by number or UUID (max 5).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "activities": {
-            "description": "Latest activities to include (default 5, max 50; 0 for the details alone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "description": "Latest activities to include (default 5, or 3 each for several tickets; max 50; 0 for the details alone).",
+            "type": "integer"
           },
           "maxChars": {
             "description": "Characters of text to keep in each activity and the description (defaults 400 and 1000; 20000 for the whole text, quoted email replies included).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           },
           "includePrivate": {
             "description": "Include private notes (default true).",
@@ -724,22 +373,15 @@
             "default": false
           },
           "includeHtml": {
-            "description": "Also return description_HTML and comment_HTML.",
+            "description": "Also return description_HTML and comment_HTML (one ticket only).",
             "type": "boolean",
             "default": false
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
-        },
-        "required": [
-          "ticket"
-        ]
+        }
       },
       "annotations": {
         "title": "Get ticket brief",
@@ -766,19 +408,11 @@
           },
           "limit": {
             "description": "Maximum matches (default 5, max 20).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         },
         "required": [
@@ -801,81 +435,42 @@
         "properties": {
           "who": {
             "description": "me (default), a person's email or name, team (everyone's tickets), or unassigned.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "role": {
             "description": "assignee (default), requestor, or either: the tickets they're assigned or raised.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "state": {
             "description": "open (default), or resolvedSince with 'since'.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "since": {
             "description": "With state=resolvedSince: resolved on or after this day (YYYY-MM-DD).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "priority": {
             "description": "Only this priority: Low, Medium, Important, or Urgent.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "include": {
             "description": "Per-row extras: waitingOn, idleDays, sla (the default for open tickets; none for resolvedSince), lastPublic (the latest public reply), counts (totals by assignee). waitingOn, idleDays and lastPublic read each row's history: one request per row.",
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "default": null
+              "type": "string"
+            }
           },
           "sort": {
             "description": "urgency (default: SLA breached, Urgent, Important, then waiting on the assignee longest), oldest, idle, or updated.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "limit": {
             "description": "Rows (default 20, max 50).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         }
       },
@@ -910,51 +505,27 @@
         "properties": {
           "kind": {
             "description": "any (default): breached or escalated; breached: breached only; escalated: escalated only.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "priority": {
             "description": "Only this priority: Low, Medium, Important, or Urgent.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "createdAfter": {
             "description": "Created on or after this day (YYYY-MM-DD).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "createdBefore": {
             "description": "Created before this day (YYYY-MM-DD). For one day: createdAfter=D, createdBefore=D+1.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "limit": {
             "description": "Maximum tickets to return (default 20, max 100).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         }
       },
@@ -974,11 +545,7 @@
         "properties": {
           "groupBy": {
             "description": "Group by: status (default), priority, or assignee.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "includeResolved": {
             "description": "true to include resolved and closed tickets.",
@@ -987,51 +554,27 @@
           },
           "priority": {
             "description": "Only this priority: Low, Medium, Important, or Urgent.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "search": {
             "description": "Only tickets matching this full-text search.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "tags": {
             "description": "Comma-separated tag filter in the form tagCategoryId_tagText (IDs from list_tag_categories).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "createdAfter": {
             "description": "Created on or after this day (YYYY-MM-DD).",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "createdBefore": {
             "description": "Created before this day (YYYY-MM-DD). For one day: createdAfter=D, createdBefore=D+1.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         }
       },
@@ -1051,227 +594,109 @@
         "properties": {
           "tickets": {
             "description": "The tickets, by number or UUID. Pass these or 'filter'.",
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "default": null
+              "type": "string"
+            }
           },
           "filter": {
             "description": "Pick the tickets by filter instead of 'tickets'.",
-            "type": [
-              "object",
-              "null"
-            ],
+            "type": "object",
             "properties": {
               "search": {
                 "description": "Full-text search.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "titlePattern": {
                 "description": "Title pattern, * for any text: 'Weekly check:*'.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "status": {
                 "description": "Only tickets in exactly this workflow state.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "priority": {
                 "description": "Low, Medium, Important, or Urgent.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "assignee": {
                 "description": "The assignee's email or name, or unassigned.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "createdAfter": {
                 "description": "Created on or after this day (YYYY-MM-DD).",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "createdBefore": {
                 "description": "Created before this day (YYYY-MM-DD). For one day: createdAfter=D, createdBefore=D+1.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "includeResolved": {
                 "description": "true to include resolved and closed tickets (default: open ones only).",
-                "type": [
-                  "boolean",
-                  "null"
-                ]
+                "type": "boolean"
               }
-            },
-            "default": null
+            }
           },
           "set": {
             "description": "The change to make on every ticket.",
-            "type": [
-              "object",
-              "null"
-            ],
+            "type": "object",
             "properties": {
               "status": {
                 "description": "Target workflow state, as update_ticket_status takes it.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "resolution": {
                 "description": "With a resolving status: fixed, cannotResolve, or cancelled.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "assignee": {
                 "description": "New assignee: an email or name from the assignee list.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "priority": {
                 "description": "Low, Medium, Important, or Urgent.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "addTags": {
                 "description": "Tags to add, keeping the others.",
-                "type": [
-                  "array",
-                  "null"
-                ],
+                "type": "array",
                 "items": {
-                  "type": [
-                    "object",
-                    "null"
-                  ],
-                  "properties": {
-                    "tagCategoryId": {
-                      "description": "ID or name of the tag category (from list_tag_categories). Can be left out when the tag's text is in one category only.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "text": {
-                      "description": "Tag text as defined in the category (case doesn't matter).",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "text"
-                  ]
+                  "type": "string"
                 }
               },
               "removeTags": {
                 "description": "Tags to remove, keeping the others.",
-                "type": [
-                  "array",
-                  "null"
-                ],
+                "type": "array",
                 "items": {
-                  "type": [
-                    "object",
-                    "null"
-                  ],
-                  "properties": {
-                    "tagCategoryId": {
-                      "description": "ID or name of the tag category (from list_tag_categories). Can be left out when the tag's text is in one category only.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "text": {
-                      "description": "Tag text as defined in the category (case doesn't matter).",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "text"
-                  ]
+                  "type": "string"
                 }
               },
               "expectedDate": {
                 "description": "New due date, YYYY-MM-DD.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               }
-            },
-            "default": null
+            }
           },
           "comment": {
             "description": "A comment to add to every ticket.",
-            "type": [
-              "object",
-              "null"
-            ],
+            "type": "object",
             "properties": {
               "text": {
                 "description": "The comment text.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "isPrivate": {
                 "description": "Required: true for a private note to agents, false for a reply the requestor sees.",
-                "type": [
-                  "boolean",
-                  "null"
-                ]
+                "type": "boolean"
               }
             },
             "required": [
               "text"
-            ],
-            "default": null
+            ]
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         }
       },
@@ -1319,19 +744,11 @@
           },
           "limit": {
             "description": "Maximum activities (default 25, max 100).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           },
           "continuationToken": {
             "description": "From the previous page, to get older activity.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "includeHtml": {
             "description": "Also return comment_HTML.",
@@ -1340,11 +757,7 @@
           },
           "maxChars": {
             "description": "Characters of each activity's text to keep (default 600; 20000 for the whole text, quoted email replies included).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         },
         "required": [
@@ -1375,19 +788,11 @@
           },
           "comment": {
             "description": "Plain-text comment.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "commentHtml": {
             "description": "HTML comment, used when 'comment' isn't given. Script, forms, images and styles are removed; link a screenshot with add_ticket_link_attachments.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           }
         },
         "required": [
@@ -1421,11 +826,7 @@
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         },
         "required": [
@@ -1477,27 +878,15 @@
           },
           "comment": {
             "description": "Plain-text comment shown with the links.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "commentHtml": {
             "description": "HTML comment, used when 'comment' isn't given. Script, forms, images and styles are removed; for a screenshot, put a link to it in 'links'.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         },
         "required": [
@@ -1523,11 +912,7 @@
         "properties": {
           "section": {
             "description": "all (default), customFields, assignees, workflows, or sla.",
-            "type": [
-              "string",
-              "null"
-            ],
-            "default": null
+            "type": "string"
           },
           "refresh": {
             "description": "true to re-read the settings (at most once every 30 seconds).",
@@ -1536,11 +921,7 @@
           },
           "timezoneOffset": {
             "description": "Your UTC offset in whole hours (default: the server's zone).",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "default": null
+            "type": "integer"
           }
         }
       },

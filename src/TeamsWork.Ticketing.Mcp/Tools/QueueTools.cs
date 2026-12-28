@@ -496,22 +496,34 @@ public sealed class QueueTools
     /// <summary>
     /// The person a 'who' names, by the rules every person argument follows: an email or name is looked up in the
     /// assignee list, where a name must match one person. An email that isn't in the list is matched as it is, so a
-    /// requestor from outside, or someone since taken off the list, can still be found.
+    /// requestor from outside, or someone since taken off the list, can still be found. A name given with it must not be
+    /// someone else's, as the tickets found may be the ones a bulk change is made to; with no list to check that against,
+    /// the two are refused.
     /// </summary>
     private Task<TicketUser> PersonAsync(string who, int? timezoneOffset, CancellationToken cancellationToken) =>
         FindPersonAsync(_client, _cache, who, "who", timezoneOffset, cancellationToken);
 
     internal static async Task<TicketUser> FindPersonAsync(TicketingClient client, InstanceCache cache, string who, string paramName, int? timezoneOffset, CancellationToken cancellationToken)
     {
-        bool email = who.Contains('@', StringComparison.Ordinal);
+        UserRef person = UserRef.Parse(who);
         var lookup = new InstanceLookup(client, cache, timezoneOffset, cancellationToken);
         try
         {
-            return (await lookup.PersonAsync(email ? new UserRef(Email: who) : new UserRef(Name: who), paramName, assigneeOnly: true))!;
+            return (await lookup.PersonAsync(person, paramName, assigneeOnly: true))!;
         }
-        catch (McpException) when (email)
+        catch (McpException ex) when (person.Email is not null && !InstanceLookup.IsMismatch(ex))
         {
-            string address = ToolValidation.RequireEmail(who, paramName);
+            string? name = Blank(person.Name) is string given && !string.Equals(given, person.Email, StringComparison.OrdinalIgnoreCase) ? given : null;
+            if (name is not null && InstanceLookup.IsUncheckable(ex))
+            {
+                throw new McpException(
+                    $"'{paramName}': whether '{name}' is {person.Email} can't be checked, as the instance's assignee list is empty or unreadable. " +
+                    "Give the email alone.");
+            }
+
+            // Another address before it makes it two people, so the text is refused whole, as no one's address.
+            bool two = name is not null && name.AsSpan().ContainsAny('@', '<');
+            string address = ToolValidation.RequireEmail(two ? who : person.Email, paramName);
             return new TicketUser(address, address, address);
         }
     }

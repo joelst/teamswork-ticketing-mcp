@@ -6,9 +6,10 @@ HTTP deployments create a workspace-based Application Insights resource in the L
 exports metrics when `ApplicationInsights:ConnectionString` is set; the pipeline supplies the connection string
 created by `infra/core.bicep`, as does `infra/scripts/Deploy-TestInstance.ps1`. No ticket content, caller identity,
 ticket ID, API key, or raw URL is used as a metric dimension. Only HTTP method, route category, upstream operation,
-and status are tagged, keeping cardinality bounded.
+status, and the names of this server's tools and their arguments are tagged, keeping cardinality bounded.
 Unrecognized incoming HTTP methods are recorded as `_OTHER`; transport failures use a bounded `error.type` value
-instead of masquerading as an HTTP status code.
+instead of masquerading as an HTTP status code. A tool or argument name the server doesn't have is recorded as `_other`,
+and an argument's value never is.
 
 The custom metrics are:
 
@@ -16,6 +17,9 @@ The custom metrics are:
 | --- | --- |
 | `ticketing.mcp.http.requests` | MCP, health, and other HTTP requests |
 | `ticketing.mcp.http.duration` | HTTP request duration in milliseconds |
+| `ticketing.mcp.tool.calls` | Tool calls, by `mcp.tool` and `outcome` (`ok`, or `error` for any failed or refused call) |
+| `ticketing.mcp.tool.arguments` | Arguments given, by `mcp.tool` and `mcp.argument`, each counted by itself |
+| `ticketing.mcp.tool.result.size` | Bytes of text in a tool's answer, by `mcp.tool` and `outcome`: roughly what the call costs the agent |
 | `ticketing.upstream.requests` | Individual Ticketing API attempts, including retries |
 | `ticketing.upstream.duration` | Time to upstream response headers, in milliseconds |
 | `ticketing.upstream.retries` | Retries initiated after a connection failure or retryable response |
@@ -36,8 +40,21 @@ customMetrics
 | order by timestamp desc
 ```
 
+To see what agents use, and what it costs them (about four bytes of English text make one token):
+
+```kusto
+customMetrics
+| where timestamp > ago(30d)
+| where name == "ticketing.mcp.tool.result.size"
+| summarize calls = sum(valueCount), averageBytes = sum(valueSum) / sum(valueCount), largest = max(valueMax)
+    by tool = tostring(customDimensions["mcp.tool"]), outcome = tostring(customDimensions["outcome"])
+| order by calls desc
+```
+
+A tool with many `_other` arguments in `ticketing.mcp.tool.arguments` is being asked for something it doesn't offer.
+
 Container Apps metrics, platform logs, and Application Insights ingestion have separate billing and retention
-behavior. The app's custom metric volume is bounded by its fixed route/operation/status dimensions; review workspace
+behavior. The app's custom metric volume is bounded by its fixed route, operation, status, tool and argument dimensions; review workspace
 retention and ingestion limits when changing traffic or the number of instruments.
 
 ## Logs and common signals
@@ -68,7 +85,7 @@ ContainerAppConsoleLogs_CL
 
 The signals starting with `API request` count requests to the Ticketing API; those starting with `call` count tool calls.
 One failure can show up in both, and a request that fails inside a tool that carries on without it (one ticket of a bulk
-update, a history `get_queue` couldn't read) only in the first. One case shows up in neither: the server's copy of the
+update or of several briefs, a history `get_queue` couldn't read) only in the first. One case shows up in neither: the server's copy of the
 help desk's settings or tags has to be read again just as the caller's share runs out, and the tool carries on without
 them. Take the counts as a guide: one refused sign-in can log several rows, and a tool name or a token a client makes up
 can put its own text in the log.
@@ -86,10 +103,9 @@ Interpret common signals as follows:
 
 - **Error**: usually a fault worth looking into. A request that `failed with 401` means the Ticketing API rejected this
   server's API key, so every call fails until the key in Key Vault is right. With `403` it refused the request: see
-  whether every call gets that or only some tickets. Two errors are a client's doing:
-  `threw an unhandled exception` after the name of a tool the server doesn't have, or with a `JsonException` when an
-  argument has the wrong type. Several of either point to a client with an old tool list: have it reconnect, and compare
-  its calls with the current tools.
+  whether every call gets that or only some tickets. One error is a client's doing: `threw an unhandled exception` after
+  the name of a tool the server doesn't have. Several point to a client with an old tool list: have it reconnect, and
+  compare its calls with the current tools.
 - **Sign-in refused**: a request came with a token that has expired, is meant for another application, or isn't a token
   at all. Anyone who can reach the address can cause these; they matter when a real user can't connect.
 - **Sign-in keys unreachable**: the server couldn't read the keys it checks tokens with from Microsoft Entra, so it
@@ -103,7 +119,7 @@ Interpret common signals as follows:
   Up to 10 seconds, the server waits and tries again; for longer it gives up at once, and tells the agent to retry later.
 - **API request held back** and **call held back**: a request limit is working. Usually it is the caller's share, 50
   requests a minute by default; it can also be the limit for the whole server, or too many requests at once. A
-  `get_ticket_brief` usually takes three or more, so an agent reading many tickets in a row gets there. Have it read
+  `get_ticket_brief` usually takes three or more for each ticket, so an agent reading many tickets in a row gets there. Have it read
   fewer at a time; don't raise the share above the vendor's 100 a minute.
 - **Call failed**: the line says why. For `no answer from the Ticketing API`, check the selected region, endpoint health,
   network path, and vendor status.
@@ -111,7 +127,7 @@ Interpret common signals as follows:
 - **Call found nothing**: usually the ID of a ticket that has been deleted. From every call at once, it points to a wrong
   `Ticketing:BaseUrl`.
 - **Call refused**: a mistyped ticket number or argument, or a guard or limit. The line names those worth telling apart,
-  such as a person outside the allowed email domains; for the rest it says `the agent was told why`. A high count can
+  such as a person outside the allowed email domains or an argument of the wrong type; for the rest it says `the agent was told why`. A high count can
   indicate stale tool descriptions or client prompts; compare against the current tool list before adding compatibility
   behavior.
 

@@ -67,7 +67,7 @@ public sealed class InstanceTools
             IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh, cancellationToken);
             // Deleted categories and tags can't be used, and colours mean nothing to an agent.
             List<TagCategoryView> items = categories
-                .Where(c => c.Deleted != true && c.Id is not null)
+                .Where(c => c.Deleted != true && !string.IsNullOrWhiteSpace(c.Id))
                 .Select(c => new TagCategoryView(c.Id!, c.Text, (c.Tags ?? []).Where(t => t.Deleted != true && t.Text is not null).Select(t => t.Text!).ToList()))
                 .ToList();
             return new PageResult<TagCategoryView>(items, items.Count, null, null, null);

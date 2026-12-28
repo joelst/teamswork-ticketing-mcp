@@ -8,7 +8,7 @@ description: |
 license: MIT
 metadata:
   author: TeamsWork Ticketing MCP
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # My ticket queue
@@ -42,7 +42,7 @@ From the TeamsWork Ticketing connector: `get_queue`, `get_ticket_brief` for a cl
    `idleDays` is how long since anyone last did anything on it.
 
 4. **Look closer only where it matters.** If the user asks about one ticket, or the next step isn't clear from the
-   row, call `get_ticket_brief` with its number.
+   row, call `get_ticket_brief` with its number, or with several (up to five) in `tickets`.
 
 5. **Summarise** in the format below, in the order `get_queue` returned, and suggest the single next action for
    each of the top tickets.

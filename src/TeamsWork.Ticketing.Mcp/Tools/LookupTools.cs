@@ -45,46 +45,298 @@ public sealed class LookupTools
 
     [McpServerTool(Name = "get_ticket_brief", Title = "Get ticket brief", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Everything needed to act on one ticket, in one call: its details, allowedNextStatuses, who it is waiting on (waitingOn, " +
-        "idleDays), its latest activity (quoted email replies removed, long text cut) and attachments. activities=0 returns the " +
-        "details alone, in one request.")]
+        "Everything needed to act on a ticket, in one call: its details, allowedNextStatuses, who it is waiting on (waitingOn, " +
+        "idleDays), its latest activity (quoted email replies removed, long text cut) and attachments. To read several tickets, " +
+        "pass up to 5 together in 'tickets' rather than calling this for each. activities=0 returns the details alone, in one " +
+        "request a ticket.")]
     public Task<string> GetTicketBrief(
-        [Description(TicketRefs.ParamText)] string ticket,
-        [Description("Latest activities to include (default 5, max 50; 0 for the details alone).")] int? activities = null,
+        [Description(TicketRefs.ParamText)] string? ticket = null,
+        [Description("Several tickets instead of 'ticket', by number or UUID (max 5).")] IReadOnlyList<string>? tickets = null,
+        [Description("Latest activities to include (default 5, or 3 each for several tickets; max 50; 0 for the details alone).")] int? activities = null,
         [Description("Characters of text to keep in each activity and the description (defaults 400 and 1000; 20000 for the whole text, quoted email replies included).")] int? maxChars = null,
         [Description("Include private notes (default true).")] bool includePrivate = true,
         [Description("Include what automation rules did (default false).")] bool includeAutomation = false,
-        [Description("Also return description_HTML and comment_HTML.")] bool includeHtml = false,
+        [Description("Also return description_HTML and comment_HTML (one ticket only).")] bool includeHtml = false,
         [Description(DateFilterText.TimezoneOffset)] int? timezoneOffset = null,
         CancellationToken cancellationToken = default)
     {
         return ToolRunner.RunAsync(async () =>
         {
-            int shown = activities is null ? 5 : activities < 0 ? throw new McpException("'activities' must be 0 or more.") : Math.Min(activities.Value, 50);
-            int chars = maxChars is null ? BriefTextChars : Math.Clamp(maxChars.Value, 100, TicketViews.FullTextChars);
-            int detailChars = maxChars is null ? TicketViews.DetailTextChars : chars;
-            Guid id = await new TicketRefs(_client, _cache, _options).ResolveAsync(ticket, timezoneOffset, cancellationToken);
-
-            if (shown == 0)
+            if (tickets is { Count: > 0 } && !string.IsNullOrWhiteSpace(ticket))
             {
-                Ticket alone = await _client.GetTicketAsync(id, includeHtml, timezoneOffset, cancellationToken);
-                _cache.Seen(alone);
-                return TicketViews.Detail(alone, includeHtml, await WorkflowStatus.WorkflowsForAsync(alone, _cache, _client, timezoneOffset, cancellationToken), detailChars);
+                throw new McpException("Pass 'ticket' or 'tickets', not both.");
+            }
+
+            // 'maxChars' doesn't cut the HTML, and that of several long threads can take more memory than a small container has.
+            if (includeHtml && tickets is { Count: > 1 })
+            {
+                throw new McpException("'includeHtml' is for one ticket at a time: pass that one as 'ticket', or leave it out.");
+            }
+
+            int shown = activities is null ? (tickets is { Count: > 1 } ? 3 : 5) : activities < 0 ? throw new McpException("'activities' must be 0 or more.") : Math.Min(activities.Value, 50);
+            int chars = maxChars is null ? BriefTextChars : Math.Clamp(maxChars.Value, 100, TicketViews.FullTextChars);
+            using var timeUp = new CancellationTokenSource(tickets is { Count: > 1 } ? BriefsDeadline : Timeout.InfiniteTimeSpan, _time);
+            using var reading = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeUp.Token);
+            var reader = new BriefReader(this, timezoneOffset, reading.Token)
+            {
+                Shown = shown,
+                Chars = chars,
+                DetailChars = maxChars is null ? TicketViews.DetailTextChars : chars,
+                IncludePrivate = includePrivate,
+                IncludeAutomation = includeAutomation,
+                IncludeHtml = includeHtml,
+            };
+            if (tickets is { Count: > 0 })
+            {
+                return await BriefsAsync(tickets, reader, timezoneOffset, reading.Token, cancellationToken);
+            }
+
+            Guid id = await new TicketRefs(_client, _cache, _options).ResolveAsync(ticket, timezoneOffset, reading.Token);
+            Brief brief = await reader.ReadAsync(id);
+            if (string.Join(" ", new[] { brief.Hint, brief.Older ? OlderHint : null, brief.QuoteHint }.OfType<string>()) is { Length: > 0 } hint)
+            {
+                brief.Content["hint"] = hint;
+            }
+
+            return brief.Content;
+        });
+    }
+
+    // Each takes three requests, besides looking up its number: five fit well within a minute's share of the quota.
+    private const int MaxBriefs = 5;
+
+    // Tickets read at once, three requests each.
+    private const int BriefConcurrency = 2;
+
+    // No ticket is started after BulkTools.TimeBudget, and reads still under way then get this long in all: clients give a
+    // call about 30 seconds, and would lose the tickets already read with it.
+    private static readonly TimeSpan BriefsDeadline = BulkTools.TimeBudget + TimeSpan.FromSeconds(5);
+
+    private const string OlderHint = "Older activity: raise 'activities' (up to 50) or call list_ticket_activities.";
+
+    /// <summary>
+    /// Several tickets' briefs. One that can't be read is reported beside the others, so a mistyped number doesn't cost the
+    /// rest, and when the request quota or the time a client gives a call runs out, the tickets not read yet are listed for
+    /// another call. When none can be read, the call fails like that of a single ticket.
+    /// </summary>
+    /// <param name="reading">Cancelled when the time is up, and with <paramref name="cancellationToken"/>, which is the caller's own.</param>
+    private async Task<JsonObject> BriefsAsync(IReadOnlyList<string> tickets, BriefReader reader, int? timezoneOffset, CancellationToken reading, CancellationToken cancellationToken)
+    {
+        ToolValidation.MaxCount(tickets, "tickets", MaxBriefs);
+        List<string> given = tickets.Select(t => t?.Trim() ?? "").ToList();   // each is checked by itself below
+        var read = new Brief?[given.Count];
+        var failed = new Exception?[given.Count];
+        long started = _time.GetTimestamp();
+
+        // What each entry is comes first, so that the numbers left to look up are known: only they share the lookups.
+        var ids = new Guid?[given.Count];
+        var numbers = new int?[given.Count];
+        var refs = new TicketRefs(_client, _cache, _options);
+        for (int i = 0; i < given.Count && !Stop(); i++)
+        {
+            await TryAsync(i, async () =>
+            {
+                (ids[i], int number) = await refs.ReadAsync(given[i], timezoneOffset, reading, "tickets");
+                numbers[i] = ids[i] is null ? number : null;
+            });
+        }
+
+        // Then the numbers, one after another. Together they may read what one lookup may, and each that needs one gets an
+        // even part of what is left: one that isn't there can take all it is given.
+        bool NeedsLookup(int i) => numbers[i] is int number && Array.IndexOf(numbers, number) == i && !_cache.Numbers.TryGet(number, out _);
+
+        int rows = _options.MaxScanTickets;
+        for (int i = 0; i < given.Count && !Stop(); i++)
+        {
+            if (numbers[i] is not int number)
+            {
+                continue;
+            }
+
+            if (Array.IndexOf(numbers, number) is int first && first < i)
+            {
+                (ids[i], failed[i]) = (ids[first], failed[first]);
+                continue;
+            }
+
+            int part = rows / Math.Max(1, Enumerable.Range(i, given.Count - i).Count(NeedsLookup));
+            var budget = new TicketRefs.LookupBudget(part);
+            await TryAsync(i, async () => ids[i] = await new TicketRefs(_client, _cache, _options, budget).FindAsync(number, timezoneOffset, reading));
+            rows -= part - budget.Left;
+        }
+
+        using var gate = new SemaphoreSlim(BriefConcurrency);
+        await Task.WhenAll(Enumerable.Range(0, given.Count).Where(i => ids[i] is Guid id && Array.IndexOf(ids, id) == i).Select(async i =>
+        {
+            await gate.WaitAsync(cancellationToken);
+            try
+            {
+                if (!Stop())
+                {
+                    await TryAsync(i, async () => read[i] = await reader.ReadAsync(ids[i]!.Value));
+                }
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }));
+
+        // A ticket given twice was read once, and what kept it from being read goes for each.
+        for (int i = 0; i < given.Count; i++)
+        {
+            failed[i] ??= ids[i] is Guid id ? failed[Array.IndexOf(ids, id)] : null;
+        }
+
+        if (read.All(b => b is null))
+        {
+            // The API's failure, if there was one, is what the log should say.
+            List<Exception> errors = failed.OfType<Exception>().ToList();
+            bool late = failed.Any(e => e is null) && Stop() && !failed.Any(IsQuota);
+            throw new McpException(
+                string.Join(" ", errors.Select(e => e.Message).Distinct(StringComparer.Ordinal).Concat(late
+                    ? ["The Ticketing API is answering too slowly to read these tickets together. Read them one at a time, or try again in a minute."]
+                    : [])),
+                errors.Select(e => e as TicketingApiException ?? e.InnerException as TicketingApiException).FirstOrDefault(e => e is not null));
+        }
+
+        var result = new JsonObject
+        {
+            ["items"] = new JsonArray(read.OfType<Brief>().Select(b =>
+            {
+                if (b.Hint is not null)
+                {
+                    b.Content["hint"] = b.Hint;
+                }
+
+                return (JsonNode?)b.Content;
+            }).ToArray()),
+        };
+        var refused = new JsonArray();
+        var notReached = new JsonArray();
+        for (int i = 0; i < given.Count; i++)
+        {
+            if (failed[i] is { } error && !IsQuota(error))
+            {
+                refused.Add(new JsonObject { ["ticket"] = TicketViews.Shorten(given[i], 64), ["error"] = error.Message });
+            }
+            else if (read[i] is null && !(ids[i] is Guid id && Array.IndexOf(ids, id) < i))
+            {
+                notReached.Add(TicketViews.Shorten(given[i], 64));
+            }
+        }
+
+        if (refused.Count > 0)
+        {
+            result["errors"] = refused;
+        }
+
+        if (notReached.Count > 0)
+        {
+            result["notReached"] = notReached;
+        }
+
+        string hint = string.Join(" ", new[]
+        {
+            notReached.Count == 0 ? null
+                : failed.Any(IsQuota) ? "The request quota ran out before the tickets in notReached: pass those again after a minute."
+                : "Time ran out before the tickets in notReached: pass those in another call.",
+            read.Any(b => b?.Older == true) ? OlderHint : null,
+            read.Select(b => b?.QuoteHint).FirstOrDefault(h => h is not null),
+        }.OfType<string>());
+        if (hint.Length > 0)
+        {
+            result["hint"] = hint;
+        }
+
+        return result;
+
+        static bool IsQuota(Exception? ex) => ex is TicketingApiException { IsRateLimited: true };
+
+        // Time counts only with several tickets, as for BriefsDeadline: with one, a late answer loses nothing already read.
+        bool Stop() => failed.Any(IsQuota) || (given.Count > 1 && _time.GetElapsedTime(started) >= BulkTools.TimeBudget);
+
+        async Task TryAsync(int i, Func<Task> action)
+        {
+            try
+            {
+                await action();
+            }
+            catch (Exception ex) when (ex is McpException or TicketingApiException && !cancellationToken.IsCancellationRequested)
+            {
+                failed[i] = ex;
+            }
+            catch (OperationCanceledException) when (reading.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                // Out of time: neither read nor failed, so it is listed as not reached.
+            }
+        }
+    }
+
+    /// <summary>One ticket's brief, and what to say about it that several briefs would each repeat.</summary>
+    private sealed record Brief(JsonObject Content, string? Hint = null, bool Older = false, string? QuoteHint = null);
+
+    /// <summary>
+    /// Reads briefs for one call. The instance settings and the caller are read once, whatever the number of tickets: a
+    /// failed read isn't cached, so each ticket would repeat the failure.
+    /// </summary>
+    private sealed class BriefReader
+    {
+        private readonly LookupTools _tools;
+        private readonly int? _timezoneOffset;
+        private readonly CancellationToken _cancellationToken;
+        private readonly Lazy<Task<Instance?>> _instance;
+        private readonly Lazy<Task<TicketUser?>> _caller;
+
+        public BriefReader(LookupTools tools, int? timezoneOffset, CancellationToken cancellationToken)
+        {
+            _tools = tools;
+            _timezoneOffset = timezoneOffset;
+            _cancellationToken = cancellationToken;
+            _instance = new(() => WorkflowStatus.InstanceAsync(tools._cache, tools._client, timezoneOffset, cancellationToken));
+            _caller = new(() => tools.CallerAsync(cancellationToken));
+        }
+
+        public required int Shown { get; init; }
+
+        public required int Chars { get; init; }
+
+        public required int DetailChars { get; init; }
+
+        public required bool IncludePrivate { get; init; }
+
+        public required bool IncludeAutomation { get; init; }
+
+        public required bool IncludeHtml { get; init; }
+
+        public async Task<Brief> ReadAsync(Guid id)
+        {
+            TicketingClient client = _tools._client;
+            InstanceCache cache = _tools._cache;
+            if (Shown == 0)
+            {
+                Ticket alone = await client.GetTicketAsync(id, IncludeHtml, _timezoneOffset, _cancellationToken);
+                cache.Seen(alone);
+
+                // One request was promised, so the settings are read only when the ticket's next steps need them, and custom
+                // fields are otherwise named from settings already at hand.
+                Instance? settings = WorkflowStatus.NeedsWorkflows(alone) ? await _instance.Value : null;
+                return new Brief(TicketViews.Detail(alone, IncludeHtml, settings?.Workflows, DetailChars, settings ?? cache.CachedInstance(_timezoneOffset)));
             }
 
             // The three reads run together; the first to fail cancels the others (no point spending quota on the history of a
             // ticket that doesn't exist), and its error is the one reported rather than the others' cancellation. Enough
             // history is read to find the latest reply, whatever is shown: it is one request either way.
-            int read = Math.Max(shown, Waiting.HistoryWindow);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            Task<Ticket> details = CancelOthersOnFailure(_client.GetTicketAsync(id, includeHtml, timezoneOffset, linked.Token), linked);
-            Task<ListResponse<Activity>> history = CancelOthersOnFailure(_client.ListActivitiesAsync(id, includeHtml, read, null, linked.Token), linked);
-            Task<ListResponse<Attachment>> attachments = CancelOthersOnFailure(_client.ListTicketAttachmentsAsync(id, timezoneOffset, linked.Token), linked);
+            int read = Math.Max(Shown, Waiting.HistoryWindow);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(_cancellationToken);
+            Task<Ticket> details = CancelOthersOnFailure(client.GetTicketAsync(id, IncludeHtml, _timezoneOffset, linked.Token), linked);
+            Task<ListResponse<Activity>> history = CancelOthersOnFailure(client.ListActivitiesAsync(id, IncludeHtml, read, null, linked.Token), linked);
+            Task<ListResponse<Attachment>> attachments = CancelOthersOnFailure(client.ListTicketAttachmentsAsync(id, _timezoneOffset, linked.Token), linked);
             try
             {
                 await Task.WhenAll(details, history, attachments);
             }
-            catch when (!cancellationToken.IsCancellationRequested)
+            catch when (!_cancellationToken.IsCancellationRequested)
             {
                 Task[] all = [details, history, attachments];
                 if (all.FirstOrDefault(t => t.IsFaulted)?.Exception?.InnerException is Exception first)
@@ -96,33 +348,25 @@ public sealed class LookupTools
             }
 
             Ticket t = await details;
-            _cache.Seen(t);
+            cache.Seen(t);
             ListResponse<Activity> h = await history;
             IReadOnlyList<Activity> recent = h.Items ?? [];
-            // The instance settings (cached), read once: the ticket's workflow and the help desk's staff both come from
-            // them, and a failed read isn't cached, so reading them twice would repeat a failure.
-            Instance? instance = null;
-            try
-            {
-                instance = await _cache.GetInstanceAsync(_client, timezoneOffset, refresh: false, cancellationToken);
-            }
-            catch (TicketingApiException)
-            {
-                // They only add to what's known: without them, states show as the ticket carries them.
-            }
 
+            // The ticket's workflow, its custom fields' titles and the help desk's staff all come from the settings; without
+            // them, states and fields show as the ticket carries them.
+            Instance? instance = await _instance.Value;
             System.Text.Json.JsonElement? workflows = t.Workflow is { Count: > 0 } ? null : instance?.Workflows;
-            JsonObject brief = TicketViews.Detail(t, includeHtml, workflows, detailChars);
+            JsonObject brief = TicketViews.Detail(t, IncludeHtml, workflows, DetailChars, instance);
 
             // The caller and everyone seen as an assignee count as staff, as in get_queue, so the two tools judge a reply
             // alike and the caller's own replies aren't taken for the requestor's.
-            TicketPeople people = TicketPeople.From(instance, _options).WithAgents(_cache.Assignees.All);
-            if (await CallerAsync(cancellationToken) is TicketUser caller)
+            TicketPeople people = TicketPeople.From(instance, _tools._options).WithAgents(cache.Assignees.All);
+            if (await _caller.Value is TicketUser caller)
             {
                 people.WithAgents([caller]);
             }
 
-            DateTimeOffset now = _time.GetUtcNow();
+            DateTimeOffset now = _tools._time.GetUtcNow();
             bool? resolved = brief["isResolved"]?.GetValue<bool>();
             Waiting.State state = Waiting.Compute(t, recent, people, resolved, complete: h.ContinuationToken is null, now,
                 WorkflowStatus.LabelOf(t, workflows));
@@ -145,19 +389,19 @@ public sealed class LookupTools
                 brief["waitingSince"] = TicketViews.Time(since);
             }
 
-            bool Hidden(Activity a) => (!includeAutomation && a.IsAutomation) || (!includePrivate && a.IsPrivate == true);
+            bool Hidden(Activity a) => (!IncludeAutomation && a.IsAutomation) || (!IncludePrivate && a.IsPrivate == true);
             List<Activity> kept = recent.Where(a => !Hidden(a)).ToList();
-            brief["activities"] = new JsonArray(kept.Take(shown).Select(a => (JsonNode?)TicketViews.Activity(a, includeHtml, chars)).ToArray());
+            brief["activities"] = new JsonArray(kept.Take(Shown).Select(a => (JsonNode?)TicketViews.Activity(a, IncludeHtml, Chars)).ToArray());
 
             // What was left out from among the activities shown: older ones are covered by the "older activity" note.
             int automation = 0, notes = 0, listed = 0;
-            foreach (Activity a in recent.TakeWhile(_ => listed < shown))
+            foreach (Activity a in recent.TakeWhile(_ => listed < Shown))
             {
                 if (!Hidden(a))
                 {
                     listed++;
                 }
-                else if (!includeAutomation && a.IsAutomation)
+                else if (!IncludeAutomation && a.IsAutomation)
                 {
                     automation++;
                 }
@@ -167,9 +411,6 @@ public sealed class LookupTools
                 }
             }
 
-            string? more = kept.Count > shown || h.ContinuationToken is not null
-                ? "Older activity: raise 'activities' (up to 50) or call list_ticket_activities."
-                : null;
             string?[] left =
             [
                 automation > 0 ? $"{automation} by automation" : null,
@@ -180,18 +421,18 @@ public sealed class LookupTools
                 : state.ResolutionUnknown ? "waitingOn is left out: the ticket's workflow doesn't say whether its state is resolved."
                 : state.AuthorUnknown ? "waitingOn is left out: the latest public reply is from someone who is neither the requestor nor known staff (a cc, say), so who the ticket waits on isn't known."
                 : $"waitingOn is left out: none of the latest {recent.Count} activities is a public reply; list_ticket_activities has older ones.";
-            if (string.Join(" ", new[] { unknown, leftOut, more }.OfType<string>()) is { Length: > 0 } hint)
-            {
-                brief["hint"] = hint;
-            }
-
             if ((await attachments).Items is { Count: > 0 } files)
             {
                 brief["attachments"] = new JsonArray(files.Select(a => (JsonNode?)TicketViews.Attachment(a, includeUrl: false)).ToArray());
             }
 
-            return brief;
-        });
+            string hint = string.Join(" ", new[] { unknown, leftOut }.OfType<string>());
+            return new Brief(
+                brief,
+                hint.Length > 0 ? hint : null,
+                Older: kept.Count > Shown || h.ContinuationToken is not null,
+                TicketViews.QuoteCutHint(brief["activities"]!.AsArray()));
+        }
     }
 
     [McpServerTool(Name = "find_similar_tickets", Title = "Find similar tickets", ReadOnly = true, Idempotent = true, OpenWorld = false)]

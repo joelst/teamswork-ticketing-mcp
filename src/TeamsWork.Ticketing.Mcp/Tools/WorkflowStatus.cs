@@ -247,11 +247,11 @@ internal static class WorkflowStatus
     /// workflow of its own, as the live API returns tickets); null otherwise, without a read.
     /// </summary>
     public static Task<JsonElement?> WorkflowsForAsync(Ticket ticket, InstanceCache cache, TicketingClient client, int? timezoneOffset, CancellationToken cancellationToken) =>
-        ticket.Workflow is { Count: > 0 } || string.IsNullOrWhiteSpace(ticket.Status)
-            ? Task.FromResult<JsonElement?>(null)
-            : InstanceWorkflowsAsync(cache, client, timezoneOffset, cancellationToken);
+        NeedsWorkflows(ticket) ? InstanceWorkflowsAsync(cache, client, timezoneOffset, cancellationToken) : Task.FromResult<JsonElement?>(null);
 
-    /// <summary>The instance's workflow settings (cached), or null when they can't be read: they only add to what's known.</summary>
+    /// <summary>Whether finding this ticket's steps takes the instance's workflows (see <see cref="WorkflowsForAsync"/>).</summary>
+    public static bool NeedsWorkflows(Ticket ticket) => ticket.Workflow is not { Count: > 0 } && !string.IsNullOrWhiteSpace(ticket.Status);
+
     /// <summary>
     /// The instance's workflows (cached) when any of these tickets needs them to show its state's label: a custom
     /// workflow's ticket, or a status that isn't a default state's name. A default-workflow ticket names its state
@@ -264,11 +264,16 @@ internal static class WorkflowStatus
     public static bool NeedLabels(IEnumerable<Ticket> tickets) =>
         tickets.Any(t => t.IsCustomWorkflow == true || (!string.IsNullOrWhiteSpace(t.Status) && !DefaultStates.Contains(t.Status.Trim(), StringComparer.OrdinalIgnoreCase)));
 
-    public static async Task<JsonElement?> InstanceWorkflowsAsync(InstanceCache cache, TicketingClient client, int? timezoneOffset, CancellationToken cancellationToken)
+    /// <summary>The instance's workflow settings (cached), or null when they can't be read.</summary>
+    public static async Task<JsonElement?> InstanceWorkflowsAsync(InstanceCache cache, TicketingClient client, int? timezoneOffset, CancellationToken cancellationToken) =>
+        (await InstanceAsync(cache, client, timezoneOffset, cancellationToken))?.Workflows;
+
+    /// <summary>The instance settings (cached), or null when they can't be read: here they only add to what's known.</summary>
+    public static async Task<Instance?> InstanceAsync(InstanceCache cache, TicketingClient client, int? timezoneOffset, CancellationToken cancellationToken)
     {
         try
         {
-            return (await cache.GetInstanceAsync(client, timezoneOffset, refresh: false, cancellationToken)).Workflows;
+            return await cache.GetInstanceAsync(client, timezoneOffset, refresh: false, cancellationToken);
         }
         catch (TicketingApiException)
         {

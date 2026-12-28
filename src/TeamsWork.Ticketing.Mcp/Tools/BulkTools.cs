@@ -104,9 +104,17 @@ public sealed partial class BulkTools
 
             // Taken before the tickets are read, so every read is at or after it.
             DateTimeOffset readFrom = _store.Now;
-            (List<Picked> picked, string? pickHint) = filter is not null
-                ? await PickByFilterAsync(filter, workflows, change.Status is not null, timezoneOffset, cancellationToken)
-                : await PickByRefsAsync(tickets!, change.Status is not null, timezoneOffset, cancellationToken);
+            List<Picked> picked;
+            string? pickHint;
+            string? filterAssignee = null;
+            if (filter is not null)
+            {
+                (picked, pickHint, filterAssignee) = await PickByFilterAsync(filter, workflows, change.Status is not null, timezoneOffset, cancellationToken);
+            }
+            else
+            {
+                (picked, pickHint) = await PickByRefsAsync(tickets!, change.Status is not null, timezoneOffset, cancellationToken);
+            }
 
             IReadOnlyList<TagCategory> categories = change.AddTags.Count > 0 || change.RemoveTags.Count > 0 ? await lookup.TagCategoriesAsync(change.RemoveTags) : [];
             // A mistake in the tags given (a removal with no text or an unknown category, a tag both added and removed)
@@ -135,12 +143,14 @@ public sealed partial class BulkTools
                 }
             }
 
-            var result = new JsonObject
+            var result = new JsonObject { ["count"] = items.Count };
+            if (filterAssignee is not null)
             {
-                ["count"] = items.Count,
-                ["to"] = change.Describe(),
-                ["items"] = rows,
-            };
+                result["filterAssignee"] = filterAssignee;   // part of a name can pick them, so say whose tickets these are
+            }
+
+            result["to"] = change.Describe();
+            result["items"] = rows;
             if (unchanged.Count > 0)
             {
                 result["unchanged"] = unchanged;
@@ -551,11 +561,12 @@ public sealed partial class BulkTools
         }
     }
 
-    /// <summary>The tickets a filter picks, refused when there are more than a batch takes.</summary>
-    private async Task<(List<Picked> Tickets, string? Hint)> PickByFilterAsync(BulkFilter filter, System.Text.Json.JsonElement? workflows, bool wholeTickets, int? timezoneOffset, CancellationToken cancellationToken)
+    /// <summary>The tickets a filter picks, refused when there are more than a batch takes, and the person its assignee turned out to be.</summary>
+    private async Task<(List<Picked> Tickets, string? Hint, string? Assignee)> PickByFilterAsync(BulkFilter filter, System.Text.Json.JsonElement? workflows, bool wholeTickets, int? timezoneOffset, CancellationToken cancellationToken)
     {
         Regex? titlePattern = ToolValidation.OptionalText(filter.TitlePattern, "filter.titlePattern", 500) is string pattern ? Glob(pattern) : null;
         string? assigneeText = ToolValidation.OptionalText(filter.Assignee, "filter.assignee", 320);
+        string? assignee = null;
         Func<Ticket, bool> assigneeMatches = _ => true;
         if (string.Equals(assigneeText, "unassigned", StringComparison.OrdinalIgnoreCase))
         {
@@ -564,6 +575,7 @@ public sealed partial class BulkTools
         else if (assigneeText is not null)
         {
             TicketUser them = await QueueTools.FindPersonAsync(_client, _cache, assigneeText, "filter.assignee", timezoneOffset, cancellationToken);
+            assignee = TicketViews.Person(them);
             assigneeMatches = t => TicketPeople.IsPerson(t.Assignee, them.Id, them.Email);
         }
 
@@ -603,7 +615,7 @@ public sealed partial class BulkTools
             throw new McpException($"{scan.Matches.Count} tickets match; a batch takes at most {MaxTickets}. Narrow the filter, or split it (by createdAfter and createdBefore, say).");
         }
 
-        return (scan.Matches, TicketScan.TruncationHint(scan, query, _client.TimeZones));
+        return (scan.Matches, TicketScan.TruncationHint(scan, query, _client.TimeZones), assignee);
     }
 
     /// <summary>
@@ -712,10 +724,11 @@ public sealed partial class BulkTools
 
         string? assigneeText = ToolValidation.OptionalText(set?.Assignee, "set.assignee", 320);
         TicketUser? assignee = assigneeText is null ? null
-            : await lookup.PersonAsync(assigneeText.Contains('@', StringComparison.Ordinal) ? new UserRef(Email: assigneeText) : new UserRef(Name: assigneeText), "set.assignee", assigneeOnly: true);
+            : await lookup.PersonAsync(UserRef.Parse(assigneeText), "set.assignee", assigneeOnly: true);
         ToolValidation.MaxCount(set?.AddTags, "set.addTags", 20);
         ToolValidation.MaxCount(set?.RemoveTags, "set.removeTags", 20);
-        List<TicketTag> addTags = await lookup.TagsAsync(set?.AddTags, "set.addTags") ?? [];
+        List<TagRef> removeTags = set?.RemoveTags?.Select(r => r.AsTagRef()).ToList() ?? [];
+        List<TicketTag> addTags = await lookup.TagsAsync(set?.AddTags, "set.addTags", removeTags) ?? [];
 
         string? text = null;
         bool isPrivate = false;
@@ -735,12 +748,12 @@ public sealed partial class BulkTools
             text,
             isPrivate,
             timezoneOffset);
-        if (plan is { Status: null, Assignee: null, Priority: null, ExpectedDate: null, CommentText: null } && addTags.Count == 0 && set?.RemoveTags is not { Count: > 0 })
+        if (plan is { Status: null, Assignee: null, Priority: null, ExpectedDate: null, CommentText: null } && addTags.Count == 0 && removeTags.Count == 0)
         {
             throw new McpException("Nothing to change: give 'set' (status, assignee, priority, tags or due date) or a 'comment'.");
         }
 
-        return new Change(plan, status, addTags, set?.RemoveTags?.Select(r => r.AsTagRef()).ToList() ?? []);
+        return new Change(plan, status, addTags, removeTags);
     }
 
     /// <summary>The change asked for, with the tag edits, which are worked out per ticket.</summary>

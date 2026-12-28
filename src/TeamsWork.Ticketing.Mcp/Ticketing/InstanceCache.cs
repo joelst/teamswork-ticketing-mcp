@@ -139,6 +139,18 @@ public sealed class InstanceCache
         }
     }
 
+    /// <summary>Whether the tags are cached. If not, whoever asks for them next gets a list read from the API then.</summary>
+    public bool HasTagCategories
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return Usable(_tags, refresh: false) is not null;
+            }
+        }
+    }
+
     /// <summary>
     /// Tag categories that haven't been deleted, or every one with <paramref name="includeDeleted"/>: a ticket can still
     /// have a tag from a deleted category, and reading it as another category's would rewrite it. <paramref name="refresh"/>

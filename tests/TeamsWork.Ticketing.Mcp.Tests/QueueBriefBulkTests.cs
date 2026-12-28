@@ -312,7 +312,7 @@ public sealed class QueueBriefBulkTests
 
         Assert.Equal(("assignee", "2026-11-18T12:00:00Z"), (b.GetProperty("waitingOn").GetString(), b.GetProperty("waitingSince").GetString()));
         Assert.Equal((9, 1), (b.GetProperty("ageDays").GetInt32(), b.GetProperty("idleDays").GetInt32()));
-        Assert.Equal(["a2", "a1"], b.GetProperty("activities").EnumerateArray().Select(a => a.GetProperty("id").GetString()));
+        Assert.Equal(["2026-11-18T12:00:00Z", "2026-11-10T12:00:00Z"], b.GetProperty("activities").EnumerateArray().Select(a => a.GetProperty("on").GetString()));
         Assert.Contains("Left out: 1 by automation", b.GetProperty("hint").GetString(), StringComparison.Ordinal);
         Assert.False(b.TryGetProperty("attachments", out _)); // none, so left out
     }
@@ -362,7 +362,7 @@ public sealed class QueueBriefBulkTests
 
         using JsonDocument doc = JsonDocument.Parse(await new LookupTools(client, cache, options, Clock).GetTicketBrief(Id(1), includePrivate: false, cancellationToken: Ct));
 
-        Assert.Equal(["r"], doc.RootElement.GetProperty("activities").EnumerateArray().Select(a => a.GetProperty("id").GetString()));
+        Assert.Equal(["public"], doc.RootElement.GetProperty("activities").EnumerateArray().Select(a => a.GetProperty("text").GetString()));
     }
 
     // ---- Bulk update ---------------------------------------------------------------------------------------------
@@ -1408,20 +1408,22 @@ public sealed class QueueBriefBulkTests
         List<TagCategory> categories = Parse<ListResponse<TagCategory>>("""{"items":[{"id":"net","text":"Network"},{"id":"prod","text":"Products"}]}""").Items!.ToList();
 
         McpException ex = Assert.Throws<McpException>(() => TagEdits.Apply(current, [], [new TagRef { Text = "vpn" }], categories));
+        McpException gone = Assert.Throws<McpException>(() => TagEdits.Apply(current, [], [new TagRef { Text = "vpn" }], [categories[0]]));
         (List<TicketTag> tags, _) = TagEdits.Apply(current, [], [new TagRef { Text = "VPN", TagCategoryId = "Products" }], categories);
 
-        Assert.Contains("Network, Products", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("'Network: vpn' or 'Products: vpn'", ex.Message, StringComparison.Ordinal);
+        Assert.EndsWith("'Network: vpn'. No text can name the one in prod: for that, pass the whole list in 'tags' instead.", gone.Message, StringComparison.Ordinal);
         Assert.Equal([new TicketTag("net", "VPN")], tags);
     }
 
     [Fact]
-    public void Full_text_keeps_its_indentation_and_its_quoted_reply_note_points_where_to_get_it()
+    public void Full_text_keeps_its_indentation_and_says_when_a_quoted_reply_was_cut()
     {
         Activity a = Parse<Activity>("""{"id":"a","action":"commented","comment":"    indented code\n    more","createdOn":"2026-11-18T12:00:00Z"}""");
 
         Assert.Equal("    indented code\n    more", TicketViews.Activity(a, includeHtml: false, TicketViews.FullTextChars)["text"]!.GetValue<string>());
         Assert.Equal("    indented code\n    more", TicketViews.Activity(a, includeHtml: false)["text"]!.GetValue<string>());   // fits, so kept as written
-        Assert.EndsWith("[quoted reply cut; list_ticket_activities with maxChars=20000 has it]",
+        Assert.EndsWith("[quoted reply cut]",
             TicketViews.StripQuoted("Thanks.\r\nFrom: Pat\r\nSent: Monday, November 18, 2026 10:00 AM\r\nTo: Help desk\r\nSubject: Re: help\r\n\r\nOld text"), StringComparison.Ordinal);
     }
 
@@ -1770,7 +1772,7 @@ public sealed class QueueBriefBulkTests
 
         string? reply = TicketViews.Reply("\r\n  " + text, 160);
 
-        Assert.EndsWith("[quoted reply cut; list_ticket_activities with maxChars=20000 has it]", reply, StringComparison.Ordinal);
+        Assert.EndsWith("[quoted reply cut]", reply, StringComparison.Ordinal);
         Assert.Contains("[142 more characters]", reply, StringComparison.Ordinal);   // the new part's count (its indentation kept), not the note's
     }
 

@@ -175,7 +175,7 @@ public sealed class UsabilityTests
         McpException ex = await Assert.ThrowsAsync<McpException>(() =>
             new TicketRefs(client, cache, options.Value, new TicketRefs.LookupBudget(0)).ResolveAsync("2213", null, Ct));
 
-        Assert.Contains("used up", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("reached their share", ex.Message, StringComparison.Ordinal);
         Assert.Empty(handler.Requests);
     }
 
@@ -466,8 +466,10 @@ public sealed class UsabilityTests
         Assert.Equal("""[{"text":"Shared","tagCategoryId":"cat2"},{"text":"shared","tagCategoryId":"cat3"},"Network"]""", shown.ToJsonString());
     }
 
-    [Fact]
-    public async Task A_removal_naming_a_category_renamed_since_the_cache_was_filled_reads_the_categories_again()
+    [Theory]
+    [InlineData("Network", "Location")]
+    [InlineData("Location: Network", null)]
+    public async Task A_removal_naming_a_category_renamed_since_the_cache_was_filled_reads_the_categories_again(string text, string? category)
     {
         var handler = new FakeHttpHandler()
             .Enqueue(HttpStatusCode.OK, Categories)                                    // cached while "Area"
@@ -480,9 +482,35 @@ public sealed class UsabilityTests
         time.Advance(InstanceCache.MinRefreshInterval + TimeSpan.FromSeconds(1));
 
         await new TicketTools(client, new FixedActor(Jane), cache, options)
-            .UpdateTicket(TicketA, removeTags: [new TagRef { Text = "Network", TagCategoryId = "Location" }], cancellationToken: Ct);
+            .UpdateTicket(TicketA, removeTags: [new TagRef { Text = text, TagCategoryId = category }], cancellationToken: Ct);
 
         Assert.Equal([("cat2", "Hardware")], SentTags(handler.Requests[3]));
+    }
+
+    // "Kind: Hardware" is Kind's Hardware tag until a tag of that very text is made, which a cached list doesn't show yet.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_category_and_tag_is_not_read_from_an_old_list_when_a_tag_has_that_very_text(bool add)
+    {
+        const string Old = """{"items":[{"id":"cat2","text":"Kind","tags":[{"text":"Hardware"}]},{"id":"cat1","text":"Area","tags":[{"text":"Network"}]}]}""";
+        var handler = new FakeHttpHandler().Enqueue(HttpStatusCode.OK, Old);
+        string now = Old.Replace("""{"text":"Network"}""", """{"text":"Network"},{"text":"Kind: Hardware"}""", StringComparison.Ordinal);
+        handler.Enqueue(r => FakeHttpHandler.Json(HttpStatusCode.OK, r.RequestUri!.AbsolutePath.EndsWith("/tags", StringComparison.Ordinal) ? now : TicketWithTags("Network", "Hardware")));
+        handler.Enqueue(r => FakeHttpHandler.Json(HttpStatusCode.OK, r.RequestUri!.AbsolutePath.EndsWith("/tags", StringComparison.Ordinal) ? now : TicketWithTags("Network", "Hardware")));
+        handler.Enqueue(HttpStatusCode.OK, $$$"""{"item":{"id":"{{{TicketA}}}"}}""");
+        var time = new MutableTime(new DateTimeOffset(2026, 11, 20, 12, 0, 0, TimeSpan.Zero));
+        (TicketingClient client, InstanceCache cache, IOptions<TicketingOptions> options) = Build(handler, time: time);
+        await cache.GetTagCategoriesAsync(client, refresh: false, Ct);
+        time.Advance(InstanceCache.MinRefreshInterval + TimeSpan.FromSeconds(1));
+        TagRef[] tag = [new TagRef { Text = "Kind: Hardware" }];
+
+        await new TicketTools(client, new FixedActor(Jane), cache, options)
+            .UpdateTicket(TicketA, addTags: add ? tag : null, removeTags: add ? null : tag, cancellationToken: Ct);
+
+        Assert.Equal(
+            add ? [("cat1", "Network"), ("cat2", "Hardware"), ("cat1", "Kind: Hardware")] : [("cat1", "Network"), ("cat2", "Hardware")],
+            SentTags(handler.Requests[3]));
     }
 
     [Fact]
@@ -560,7 +588,7 @@ public sealed class UsabilityTests
 
         McpException ex = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(new TagRef { Text = "shared" }, 0, categories));
 
-        Assert.Contains("Kind, Other", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("'Kind: shared' or 'Other: shared'", ex.Message, StringComparison.Ordinal);
         Assert.Equal(new Ticketing.Models.TicketTag("cat3", "Shared"), InstanceLookup.MatchTag(new TagRef { TagCategoryId = "other", Text = "shared" }, 0, categories));
     }
 

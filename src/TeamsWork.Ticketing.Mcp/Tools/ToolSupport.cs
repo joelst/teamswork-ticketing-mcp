@@ -92,6 +92,22 @@ public sealed record UserRef(
     [property: Description("Email address. On its own, it is looked up in the assignee list.")]
     [property: JsonPropertyName("email")] string? Email = null)
 {
+    /// <summary>
+    /// A person given as text: "Name &lt;email&gt;", the way results show people, an email, or a name. Both parts of the
+    /// first are kept, so both have to match the same person.
+    /// </summary>
+    internal static UserRef Parse(string text)
+    {
+        string given = text.Trim();
+        int open = given.LastIndexOf('<');
+        if (open >= 0 && given.EndsWith('>') && given[(open + 1)..^1].Trim() is { } address && address.Contains('@', StringComparison.Ordinal))
+        {
+            return new UserRef(Name: open == 0 ? null : given[..open].Trim(), Email: address);
+        }
+
+        return given.Contains('@', StringComparison.Ordinal) ? new UserRef(Email: given) : new UserRef(Name: given);
+    }
+
     internal bool IsComplete =>
         !string.IsNullOrWhiteSpace(Id) && !string.IsNullOrWhiteSpace(Name) && !string.IsNullOrWhiteSpace(Email);
 

@@ -115,6 +115,9 @@ internal static partial class TicketViews
     /// <summary>Where to cut a text at most <paramref name="max"/> characters long without splitting a surrogate pair (an emoji, say).</summary>
     private static int Cut(string text, int max) => max > 0 && char.IsHighSurrogate(text[max - 1]) ? max - 1 : max;
 
+    /// <summary>What a caller gave, to name it in a result without sending back one that is far too long.</summary>
+    internal static string Shorten(string text, int max) => text.Length <= max ? text : text[..Cut(text, max)] + "...";
+
     /// <summary>
     /// A ticket's SLA state in one word, worst first (rtBreached, frtBreached, rtEscalated, frtEscalated), ok only when all
     /// four flags are there and false, and null when that isn't known: a missing flag could be a breach.
@@ -161,7 +164,15 @@ internal static partial class TicketViews
             : Clip(t[..quote.Index].TrimEnd(), max) + QuoteCutNote;
     }
 
-    private const string QuoteCutNote = " [quoted reply cut; list_ticket_activities with maxChars=20000 has it]";
+    private const string QuoteCutNote = " [quoted reply cut]";
+
+    /// <summary>
+    /// Said once for a result in which a quoted reply was cut, rather than after each one; null when none was.
+    /// </summary>
+    public static string? QuoteCutHint(IEnumerable<JsonNode?> activities) =>
+        activities.Any(a => (string?)a?["text"] is string text && text.EndsWith(QuoteCutNote, StringComparison.Ordinal))
+            ? "[quoted reply cut]: maxChars=20000 keeps the earlier email a reply quotes."
+            : null;
 
     // ---- Tickets ----------------------------------------------------------------------------------------------------
 
@@ -170,7 +181,8 @@ internal static partial class TicketViews
     /// (description, custom fields, resolution comment); scans that read whole tickets leave them out.
     /// </summary>
     /// <param name="textChars">How much of each text value to keep in a custom field.</param>
-    public static JsonObject Row(Ticket t, bool content = false, JsonElement? workflows = null, int textChars = ListTextChars)
+    /// <param name="instance">The instance settings, when they are at hand, for naming custom fields by their titles.</param>
+    public static JsonObject Row(Ticket t, bool content = false, JsonElement? workflows = null, int textChars = ListTextChars, Instance? instance = null)
     {
         var o = new JsonObject();
         Number(o, t);
@@ -181,8 +193,8 @@ internal static partial class TicketViews
         Add(o, "requestor", Person(t.Requestor));
         Add(o, "createdOn", Time(t.CreatedOn));
         Add(o, "lastUpdatedOn", Time(t.LastUpdatedOn));
-        Add(o, "expectedDate", t.ExpectedDate);
-        Add(o, "tags", Tags(t.Tags));
+        Add(o, "expectedDate", Blank(t.ExpectedDate));
+        Add(o, "tags", Tags(t.Tags, categories: false));
         SlaFlags(o, t);
         if (content)
         {
@@ -196,7 +208,7 @@ internal static partial class TicketViews
             Add(o, "lastResolutionOn", Time(t.LastResolutionOn));
             if (t.CustomFields is { ValueKind: not JsonValueKind.Null and not JsonValueKind.Undefined } fields)
             {
-                o["customFields"] = ClipTexts(JsonNode.Parse(fields.GetRawText()), textChars);
+                o["customFields"] = ClipTexts(InstanceLookup.NamedCustomFields(fields, instance), textChars);
             }
         }
 
@@ -235,9 +247,14 @@ internal static partial class TicketViews
     /// One ticket in full, for acting on it: everything a row has, its description and resolution, whether it is
     /// resolved, and where it can go next. Its UUID is included, in case its number can't be looked up.
     /// </summary>
-    public static JsonObject Detail(Ticket t, bool includeHtml, JsonElement? instanceWorkflows = null, int textChars = DetailTextChars)
+    public static JsonObject Detail(Ticket t, bool includeHtml, JsonElement? instanceWorkflows = null, int textChars = DetailTextChars, Instance? instance = null)
     {
-        JsonObject o = Row(t, content: true, instanceWorkflows, textChars);
+        JsonObject o = Row(t, content: true, instanceWorkflows, textChars, instance);
+        if (Tags(t.Tags) is { } tags)
+        {
+            o["tags"] = tags;   // with their categories, for changing them
+        }
+
         o.Remove("description");
         o.Remove("lastResolutionComment");
         Add(o, "id", t.Id);
@@ -286,7 +303,6 @@ internal static partial class TicketViews
     public static JsonObject Activity(Activity a, bool includeHtml, int maxChars = ActivityTextChars)
     {
         var o = new JsonObject();
-        Add(o, "id", a.Id);
         Add(o, "on", Time(a.When));
         Add(o, "by", Person(a.Author));
         string? text = maxChars >= FullTextChars ? Clip(a.Comment, maxChars) : Reply(a.Comment, maxChars);
@@ -339,8 +355,7 @@ internal static partial class TicketViews
     public static JsonObject Attachment(Attachment a, bool includeUrl)
     {
         var o = new JsonObject();
-        Add(o, "id", a.Id);
-        Add(o, "name", a.Filename ?? a.Caption);
+        Add(o, "name", a.Filename ?? a.Caption ?? a.Id);
         if (a.Caption is not null && a.Filename is not null && !string.Equals(a.Caption, a.Filename, StringComparison.Ordinal))
         {
             Add(o, "caption", a.Caption);
@@ -405,6 +420,24 @@ internal static partial class TicketViews
             : $"The ticket the API returned doesn't show everything asked for: {string.Join("; ", differs)}. Check it with get_ticket_brief.");
     }
 
+    /// <summary>
+    /// The custom fields a write set, as the call named them, with the people put in each: part of a name is enough to find
+    /// someone, so who that was has to be seen. <paramref name="written"/> has the fields in the order they were given.
+    /// </summary>
+    public static List<string>? CustomFieldsSet(Dictionary<string, JsonElement>? given, JsonElement? written)
+    {
+        if (given is not { Count: > 0 } || written is not JsonElement values)
+        {
+            return null;
+        }
+
+        return given.Keys.Zip(values.EnumerateObject(), (name, field) => People(field.Value) is { Length: > 0 } people ? $"{name}: {people}" : name).ToList();
+
+        static string? People(JsonElement value) => value.ValueKind == JsonValueKind.Array && value.EnumerateArray().All(p => p.ValueKind == JsonValueKind.Object)
+            ? string.Join(", ", value.EnumerateArray().Select(p => Person(p.GetProperty("name").GetString(), p.GetProperty("email").GetString())))
+            : null;
+    }
+
     /// <summary>The acknowledgement every write returns: which ticket, what changed, and who it was recorded as.</summary>
     public static WriteAck Ack(Ticket? ticket, ActingUser actor, Dictionary<string, object?>? changed = null, string? activityId = null, string? warning = null) =>
         new(true, ticket?.TicketNo, ticket?.TicketNo is null ? ticket?.Id : null, NonNull(changed), activityId,
@@ -448,29 +481,32 @@ internal static partial class TicketViews
     /// A ticket's tags, from either shape the API uses: a plain text as it is, and a {tagCategoryId, text} tag with its
     /// category kept, so two tags with the same text in different categories can be told apart (removeTags needs it).
     /// </summary>
-    public static JsonArray? Tags(JsonElement? tags)
+    /// <param name="categories">False for a row in a list, which gives the category only of a text the ticket has twice.</param>
+    public static JsonArray? Tags(JsonElement? tags, bool categories = true)
     {
         if (tags is not { ValueKind: JsonValueKind.Array } list || list.GetArrayLength() == 0)
         {
             return null;
         }
 
+        static string? TextOf(JsonElement tag) => Blank(tag.ValueKind switch
+        {
+            JsonValueKind.String => tag.GetString(),
+            JsonValueKind.Object when tag.TryGetProperty("text", out JsonElement t) && t.ValueKind == JsonValueKind.String => t.GetString(),
+            _ => null,
+        });
+
         var texts = new JsonArray();
         foreach (JsonElement tag in list.EnumerateArray())
         {
-            string? text = tag.ValueKind switch
-            {
-                JsonValueKind.String => tag.GetString(),
-                JsonValueKind.Object when tag.TryGetProperty("text", out JsonElement t) && t.ValueKind == JsonValueKind.String => t.GetString(),
-                _ => null,
-            };
-            if (Blank(text) is not string value)
+            if (TextOf(tag) is not string value)
             {
                 continue;
             }
 
             if (tag.ValueKind == JsonValueKind.Object && tag.TryGetProperty("tagCategoryId", out JsonElement category) &&
-                Blank(category.ValueKind == JsonValueKind.String ? category.GetString() : null) is string categoryId)
+                Blank(category.ValueKind == JsonValueKind.String ? category.GetString() : null) is string categoryId &&
+                (categories || list.EnumerateArray().Count(other => string.Equals(TextOf(other), value, StringComparison.OrdinalIgnoreCase)) > 1))
             {
                 texts.Add(new JsonObject { ["text"] = value, ["tagCategoryId"] = categoryId });
             }

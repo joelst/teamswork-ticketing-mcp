@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using ModelContextProtocol;
 using TeamsWork.Ticketing.Mcp.Ticketing;
@@ -25,6 +26,9 @@ internal sealed partial class InstanceLookup
     private Instance? _instance;
     private bool _refreshed;
 
+    // The tags as this call has read them itself. Once it has, all of it goes by them (see CategoriesForAsync).
+    private IReadOnlyList<TagCategory>? _tagsRead;
+
     public InstanceLookup(TicketingClient client, InstanceCache cache, int? timezoneOffset, CancellationToken cancellationToken, IReadOnlySet<string>? externalDomains = null)
     {
         _client = client;
@@ -48,7 +52,8 @@ internal sealed partial class InstanceLookup
         return await WithInstanceAsync(instance => ResolvePerson(person, paramName, instance, assigneeOnly, _externalDomains));
     }
 
-    public async Task<List<TicketTag>?> TagsAsync(IReadOnlyList<TagRef>? tags, string paramName = "tags")
+    /// <param name="removed">The tags the same call takes off, so that both are read by one list (see <see cref="CategoriesForAsync"/>).</param>
+    public async Task<List<TicketTag>?> TagsAsync(IReadOnlyList<TagRef>? tags, string paramName = "tags", IReadOnlyList<TagRef>? removed = null)
     {
         if (tags is null)
         {
@@ -60,7 +65,8 @@ internal sealed partial class InstanceLookup
             return [];
         }
 
-        IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken);
+        // Deleted categories too, though none of their tags can be added: a text that was a tag of one isn't another's.
+        IReadOnlyList<TagCategory> categories = await CategoriesForAsync([.. tags, .. removed ?? []]);
         try
         {
             return tags.Select((t, i) => MatchTag(t, i, categories, paramName)).ToList();
@@ -68,7 +74,7 @@ internal sealed partial class InstanceLookup
         catch (McpException ex) when (IsMiss(ex))
         {
             // A tag added since the cache was filled isn't in it yet: read the tags once more before giving up.
-            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken);
+            categories = await CategoriesAsync(refresh: true);
             return tags.Select((t, i) => MatchTag(t, i, categories, paramName)).ToList();
         }
     }
@@ -81,34 +87,63 @@ internal sealed partial class InstanceLookup
     /// </summary>
     public async Task<List<TicketTag>> CurrentTagsAsync(JsonElement? ticketTags)
     {
-        IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken, includeDeleted: true);
+        IReadOnlyList<TagCategory> categories = await CategoriesAsync(refresh: false);
         try
         {
             return TagEdits.Current(ticketTags, categories);
         }
         catch (McpException ex) when (IsMiss(ex))
         {
-            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken, includeDeleted: true);
-            return TagEdits.Current(ticketTags, categories);
+            return TagEdits.Current(ticketTags, await CategoriesAsync(refresh: true));
         }
     }
 
     /// <summary>
-    /// The instance's tag categories (cached), for resolving the categories <paramref name="remove"/> names. Read once more
+    /// The instance's tag categories (cached), for resolving the tags and categories <paramref name="remove"/> names. Read once more
     /// if one of them isn't found, in case it was added or renamed since the cache was filled, as with added tags. Deleted
     /// categories are included, after the active ones, since a ticket can still have a tag from one.
     /// </summary>
     public async Task<IReadOnlyList<TagCategory>> TagCategoriesAsync(IReadOnlyList<TagRef> remove)
     {
-        IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken, includeDeleted: true);
-        bool missing = remove.Any(r => !string.IsNullOrWhiteSpace(r.TagCategoryId) && TagEdits.FindCategory(r.TagCategoryId.Trim(), categories) is null);
-        if (missing)
+        IReadOnlyList<TagCategory> categories = await CategoriesForAsync(remove);
+        if (remove.Any(r => !string.IsNullOrWhiteSpace(r.TagCategoryId) && TagEdits.FindCategory(r.TagCategoryId.Trim(), categories) is null))
         {
-            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken, includeDeleted: true);
+            categories = await CategoriesAsync(refresh: true);
         }
 
         return categories.OrderBy(c => c.Deleted == true).ToList();
     }
+
+    private async Task<IReadOnlyList<TagCategory>> CategoriesAsync(bool refresh) =>
+        _tagsRead ?? await _cache.GetTagCategoriesAsync(_client, refresh, _cancellationToken, includeDeleted: true);
+
+    /// <summary>
+    /// The tag categories, deleted ones too, for reading the tags <paramref name="given"/>. A text the cached list doesn't have
+    /// may be a tag added since. If it would be taken for a category and its tag, that is another tag, so the list is read from
+    /// the API first: the cache re-reads only once in 30 seconds, and refusing instead would refuse the very text an error
+    /// just said to write. A list that wasn't cached has just been read, so it will do. Any other such text can only be
+    /// refused, so for that the cache's own re-read is enough.
+    /// </summary>
+    private async Task<IReadOnlyList<TagCategory>> CategoriesForAsync(IReadOnlyList<TagRef> given)
+    {
+        bool cached = _cache.HasTagCategories;
+        IReadOnlyList<TagCategory> categories = await CategoriesAsync(refresh: false);
+        if (_tagsRead is not null || !given.Any(t => IsUnlistedText(t, categories)))
+        {
+            return categories;
+        }
+
+        if (given.Any(t => IsUnlistedText(t, categories) && Qualified(t.Text!.Trim(), categories) is not null))
+        {
+            return _tagsRead = cached ? (await _client.ListTagCategoriesAsync(_cancellationToken)).Items ?? [] : categories;
+        }
+
+        return await CategoriesAsync(refresh: true);
+    }
+
+    /// <summary>A tag given by a text that isn't one in these categories.</summary>
+    private static bool IsUnlistedText(TagRef tag, IReadOnlyList<TagCategory> categories) =>
+        string.IsNullOrWhiteSpace(tag.TagCategoryId) && tag.Text is string text && !TagEdits.IsListed(text, categories);
 
     internal static McpException TagMiss(string message) => Miss(message);
 
@@ -163,7 +198,7 @@ internal sealed partial class InstanceLookup
         {
             // Nothing to check an assignee against; an empty list doesn't mean anyone goes. A miss, so a copy cached before
             // the list was filled in is read again.
-            throw Miss(
+            throw Uncheckable(
                 $"'{paramName}' can't be checked: the instance's assignee list is empty or unreadable, so this server can't assign tickets. " +
                 "Assign it in the Ticketing app.");
         }
@@ -249,7 +284,7 @@ internal sealed partial class InstanceLookup
     }
 
     /// <summary>
-    /// Finds the one assignee that matches every field supplied. A name that matches no one exactly may match the start
+    /// Finds the one assignee that matches every field supplied. A name that is no one's whole name may match the start
     /// of a word in a name, so "Jane" finds "Jane Doe" if she is the only one, but "ane" finds no one.
     /// </summary>
     internal static TicketUser MatchPerson(UserRef person, string paramName, Instance instance)
@@ -264,18 +299,49 @@ internal sealed partial class InstanceLookup
 
         List<Persona> people = AssigneesOf(instance);
 
+        // Taken for the start of a name, it would be whoever is called Megan.
+        if (id is null && email is null && Same(name, "me") && !people.Any(p => Same(p.Name, name)))
+        {
+            throw new McpException($"'{paramName}' takes a person's email or name, not 'me'. whoami tells who is signed in.");
+        }
+
         bool Matches(Persona p, bool partialName) =>
             (id is null || SameId(p.Id, id)) &&
             (email is null || Same(p.Email, email)) &&
             (name is null || (partialName ? StartsAWord(p.Name!, name) : Same(p.Name, name)));
 
         List<Persona> found = people.Where(p => Matches(p, partialName: false)).ToList();
-        if (found.Count == 0 && name is not null)
+        if (found.Count == 0 && name is not null && !people.Any(p => Same(p.Name, name)))
         {
             found = people.Where(p => Matches(p, partialName: true)).ToList();
         }
 
-        string wanted = email ?? name ?? id!;
+        // A name and an address of different people: one of the two is wrong, and which isn't guessed.
+        if (found.Count == 0 && email is not null && name is not null)
+        {
+            if (people.Find(p => Same(p.Email, email)) is { } listed)
+            {
+                throw Mismatch($"'{paramName}': {email} is {listed.Name} in the assignee list, not '{name}'. Give the email alone if that is who you mean.");
+            }
+
+            // However it is spelled on screen, or by the part of it that would find them, as when the name is given alone.
+            IReadOnlySet<string> skeletons = NameSkeletons(name);
+            if (people.Find(p => StartsAWord(p.Name!, name) || NameSkeletons(p.Name).Overlaps(skeletons)) is { } namesake)
+            {
+                throw Mismatch($"'{paramName}': {namesake.Name} is {namesake.Email} in the assignee list, not '{email}'. " +
+                    $"If you mean whoever has {email}, give the email alone or, for a requestor or people field, id, name, and email together.");
+            }
+
+            // Someone listed without an email can't be picked, but the name is theirs, and whose the address is can't be told.
+            if ((instance.Assignees?.Peoples ?? []).FirstOrDefault(p => Blank(p.Email) is null && Blank(p.Name) is string listedName &&
+                (StartsAWord(listedName, name) || NameSkeletons(listedName).Overlaps(skeletons))) is { } partly)
+            {
+                throw Mismatch($"'{paramName}': {partly.Name} is in the assignee list without an email, so whether {email} is theirs can't be checked. " +
+                    $"If you mean whoever has {email}, give the email alone or, for a requestor or people field, id, name, and email together.");
+            }
+        }
+
+        string wanted = (email ?? name) is not string text ? id! : id is null ? text : $"{text}' with the ID '{id}";
         return found.Count switch
         {
             1 => new TicketUser(found[0].Id!, found[0].Name!, found[0].Email!),
@@ -385,47 +451,84 @@ internal sealed partial class InstanceLookup
         name.Split([' ', '-', '.', ','], StringSplitOptions.RemoveEmptyEntries).Any(w => w.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
+    /// A tag written with its category, "Category: Tag" (the category by name or ID), or null when the text doesn't start
+    /// with a category. For a text that isn't a tag as it stands: one with a colon of its own comes first. The longest
+    /// category counts, then one with that ID before one of that name, then an active one before a deleted one. Adding and
+    /// removing both ask with the deleted categories too, so that a text means the same tag in either.
+    /// </summary>
+    internal static TagRef? Qualified(string text, IEnumerable<TagCategory> categories) =>
+        categories.Where(c => Blank(c.Id) is not null)
+            .SelectMany(c => new[] { (Name: c.Id, IsId: true, Category: c), (Name: Blank(c.Text), IsId: false, Category: c) })
+            .Where(n => n.Name is not null && text.StartsWith(n.Name + ":", StringComparison.OrdinalIgnoreCase) && Blank(text[(n.Name.Length + 1)..]) is not null)
+            .OrderByDescending(n => n.Name!.Length).ThenByDescending(n => n.IsId).ThenBy(n => n.Category.Deleted == true)
+            .Select(n => new TagRef { TagCategoryId = n.Category.Id, Text = text[(n.Name!.Length + 1)..].Trim() })
+            .FirstOrDefault();
+
+    // A tag's text, and that with room for a category before it.
+    internal const int TagChars = 256;
+    private const int QualifiedTagChars = 2 * TagChars + 8;
+
+    /// <summary>
     /// Accepts a category ID or name, and a tag's text in any case; returns the canonical ID and text. The category may be
     /// left out when exactly one category has a tag with that text.
     /// </summary>
     internal static TicketTag MatchTag(TagRef tag, int index, IReadOnlyList<TagCategory> categories, string paramName = "tags")
     {
-        string text = ToolValidation.RequireText(tag.Text, $"{paramName}[{index}].text", 256);
+        // Without its ID a category can't be written.
+        List<TagCategory> active = categories.Where(c => c.Deleted != true && Blank(c.Id) is not null).ToList();
         if (Blank(tag.TagCategoryId) is null)
         {
-            // Deleted categories are left out here as well as by the cache, so no caller can make a tag look ambiguous with one.
-            var owners = categories
-                .Where(c => c.Id is not null && c.Deleted != true && (c.Tags ?? []).Any(t => t.Deleted != true && Same(t.Text, text)))
-                .ToList();
+            string text = ToolValidation.RequireText(tag.Text, $"{paramName}[{index}].text", QualifiedTagChars);
+            bool Has(TagCategory c, string wanted) => (c.Tags ?? []).Any(t => t.Deleted != true && Same(t.Text, wanted));
+            List<TagCategory> owners = active.Where(c => Has(c, text)).ToList();
+
+            // A text that was a tag itself is read as that when it is removed, so here it isn't taken for another category's.
+            bool listed = TagEdits.IsListed(text, categories);
+            TagRef? qualified = listed ? null : Qualified(text, categories);
+            if (qualified is null)
+            {
+                ToolValidation.RequireText(text, $"{paramName}[{index}].text", TagChars);
+            }
+
+            // The tag there is to add, when what the text says is a deleted one.
+            string Instead() => Qualified(text, active) is TagRef other && active.Find(c => c.Id == other.TagCategoryId && Has(c, other.Text)) is TagCategory its &&
+                TagEdits.WithCategory(its, other.Text, categories) is string way
+                ? $" If you mean the tag '{other.Text}' of '{its.Text}', write {way}."
+                : "";
+
             return owners.Count switch
             {
-                1 => MatchTag(tag with { TagCategoryId = owners[0].Id }, index, categories, paramName),
+                1 => MatchTag(new TagRef { TagCategoryId = owners[0].Id, Text = text }, index, categories, paramName),
+                0 when listed => throw Miss($"'{paramName}[{index}].text' '{text}' was deleted from the help desk's tags, so it can't be added.{Instead()}"),
+                0 when qualified is not null && active.All(c => c.Id != qualified.TagCategoryId) && categories.First(c => c.Id == qualified.TagCategoryId) is var gone => throw Miss(
+                    $"'{paramName}[{index}].text' '{text}' names the tag '{qualified.Text}' of the category '{gone.Text}', which was deleted, so it can't be added.{Instead()}"),
+                0 when qualified is not null => MatchTag(qualified, index, categories, paramName),
                 0 => throw Miss($"'{paramName}[{index}].text' '{text}' isn't a tag in any category. list_tag_categories lists them."),
                 _ => throw new McpException(
-                    $"'{paramName}[{index}].text' '{text}' is a tag in more than one category ({string.Join(", ", owners.Select(c => c.Text ?? c.Id))}); " +
-                    "pass tagCategoryId too."),
+                    $"'{paramName}[{index}].text' '{text}' is a tag in more than one category. " +
+                    TagEdits.WithEachCategory(owners, text, categories, onTicket: null, otherwise: ", as other tags have every text it could be")),
             };
         }
 
+        string tagText = ToolValidation.RequireText(tag.Text, $"{paramName}[{index}].text", TagChars);
         string category = ToolValidation.RequireText(tag.TagCategoryId, $"{paramName}[{index}].tagCategoryId", 256);
 
-        IEnumerable<TagCategory> active = categories.Where(c => c.Deleted != true);
         TagCategory? match = active.FirstOrDefault(c => string.Equals(c.Id, category, StringComparison.Ordinal))
                              ?? active.FirstOrDefault(c => Same(c.Text, category));
         if (match?.Id is null)
         {
             throw Miss(
                 $"'{paramName}[{index}].tagCategoryId' '{category}' is not a tag category ID or name. Categories: " +
-                (categories.Count == 0 ? "(none defined)" : string.Join(", ", categories.Select(c => c.Text).Where(t => t is not null))) + ".");
+                (active.Count == 0 ? "(none defined)" : string.Join(", ", active.Select(c => c.Text).Where(t => t is not null))) + ".");
         }
 
         List<string> tagTexts = (match.Tags ?? []).Where(t => t.Deleted != true && t.Text is not null).Select(t => t.Text!).ToList();
-        string? canonical = tagTexts.FirstOrDefault(t => string.Equals(t, text, StringComparison.Ordinal))
-                            ?? tagTexts.FirstOrDefault(t => Same(t, text));
+        string? canonical = tagTexts.FirstOrDefault(t => string.Equals(t, tagText, StringComparison.Ordinal))
+                            ?? tagTexts.FirstOrDefault(t => Same(t, tagText));
         return canonical is not null
             ? new TicketTag(match.Id, canonical)
             : throw Miss(
-                $"'{paramName}[{index}].text' '{text}' is not a tag in category '{match.Text}'. Tags there: " +
+                $"'{paramName}[{index}].text' '{tagText}' is not a tag in category '{match.Text}'. Tags there: " +
                 (tagTexts.Count == 0 ? "(none)" : string.Join(", ", tagTexts.Take(30)) + (tagTexts.Count > 30 ? ", ..." : "")) + ".");
     }
 
@@ -577,14 +680,13 @@ internal sealed partial class InstanceLookup
     }
 
     /// <summary>
-    /// Each entry is resolved by <see cref="ResolvePerson"/>, like a requestor. A bare email string is shorthand for
-    /// {email}.
+    /// Each entry is resolved by <see cref="ResolvePerson"/>, like a requestor, and can be text like any person.
     /// </summary>
     private static JsonElement CheckPeopleValue(CustomField field, JsonElement value, string label, Instance instance, IReadOnlySet<string>? externalDomains)
     {
         if (value.ValueKind != JsonValueKind.Array)
         {
-            throw new McpException($"{label} takes an array of people, each an email or {{\"id\",\"name\",\"email\"}}.");
+            throw new McpException($"{label} takes an array of people, each an email, a name or {{\"id\",\"name\",\"email\"}}.");
         }
 
         RequireSingleIfNotMultiple(field, value, label);
@@ -597,9 +699,9 @@ internal sealed partial class InstanceLookup
             string param = $"customFields.{field.Title ?? field.Id}[{index++}]";
             UserRef person = entry.ValueKind switch
             {
-                JsonValueKind.String => new UserRef(Email: entry.GetString()),
+                JsonValueKind.String => UserRef.Parse(entry.GetString()!),
                 JsonValueKind.Object => ReadPerson(entry),
-                _ => throw new McpException($"{param} must be an email or {{\"id\",\"name\",\"email\"}}."),
+                _ => throw new McpException($"{param} must be an email, a name or {{\"id\",\"name\",\"email\"}}."),
             };
 
             people.Add(ResolvePerson(person, param, instance, assigneeOnly: false, externalDomains));
@@ -615,6 +717,68 @@ internal sealed partial class InstanceLookup
 
         // An empty reference is refused by MatchPerson, which names the parameter.
         return new UserRef(Text("id"), Text("name"), Text("email"));
+    }
+
+    /// <summary>The key of the option <paramref name="chosen"/> names, by key or by text, or null when none does.</summary>
+    private static string? OptionKey(List<(string Key, string? Text)> options, string chosen) =>
+        options.FirstOrDefault(o => string.Equals(o.Key, chosen, StringComparison.Ordinal)).Key
+        ?? options.FirstOrDefault(o => Same(o.Key, chosen) || Same(o.Text, chosen)).Key;
+
+    /// <summary>
+    /// A ticket's custom field values as the tools take them, for showing: each field by its title, and a list's options
+    /// by their texts, where the API gives IDs and keys that mean nothing to an agent. An ID or key stays where the title
+    /// or text wouldn't lead back to it (two fields share the title, or it isn't in the settings), or where the ticket
+    /// has another value by that title, so what is shown whole can be passed to a tool as it is.
+    /// </summary>
+    internal static JsonNode? NamedCustomFields(JsonElement values, Instance? instance)
+    {
+        if (instance is null || values.ValueKind != JsonValueKind.Object)
+        {
+            return JsonNode.Parse(values.GetRawText());
+        }
+
+        List<FieldDefinition> fields = CustomFieldsOf(instance);
+        var named = new JsonObject();
+        foreach (JsonProperty value in values.EnumerateObject())
+        {
+            FieldDefinition? field = fields.Find(f => string.Equals(f.Field.Id, value.Name, StringComparison.OrdinalIgnoreCase));
+            string? title = TitleOf(field, fields);
+            bool taken = title is not null && (named.ContainsKey(title) || values.EnumerateObject().Any(v => string.Equals(v.Name, title, StringComparison.OrdinalIgnoreCase)));
+            named[taken ? value.Name : title ?? value.Name] = field is { Conflicting: false } && TypeKey(field.Field) == "list"
+                ? OptionTexts(OptionsOf(field.Field), value.Value)
+                : JsonNode.Parse(value.Value.GetRawText());
+        }
+
+        return named;
+    }
+
+    private static string? TitleOf(FieldDefinition? field, List<FieldDefinition> fields)
+    {
+        if (Blank(field?.Field.Title) is not string title || fields.Exists(f => string.Equals(f.Field.Id, title, StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
+
+        try
+        {
+            return SingleByTitle(fields, title) == field ? title : null;
+        }
+        catch (McpException)
+        {
+            return null;   // the title of more than one field
+        }
+    }
+
+    private static JsonNode? OptionTexts(List<(string Key, string? Text)> options, JsonElement value)
+    {
+        JsonNode? Text(JsonElement chosen) =>
+            chosen.ValueKind == JsonValueKind.String &&
+            Blank(options.FirstOrDefault(o => string.Equals(o.Key, chosen.GetString(), StringComparison.Ordinal)).Text) is string text &&
+            OptionKey(options, text) == chosen.GetString()
+                ? JsonValue.Create(text)
+                : JsonNode.Parse(chosen.GetRawText());
+
+        return value.ValueKind == JsonValueKind.Array ? new JsonArray(value.EnumerateArray().Select(Text).ToArray()) : Text(value);
     }
 
     private static JsonElement CheckListValue(CustomField field, JsonElement value, string label)
@@ -636,13 +800,7 @@ internal sealed partial class InstanceLookup
         foreach (JsonElement item in value.EnumerateArray())
         {
             string chosen = item.GetString()!;
-            (string Key, string? Text) option = options.FirstOrDefault(o => string.Equals(o.Key, chosen, StringComparison.Ordinal));
-            if (option.Key is null)
-            {
-                option = options.FirstOrDefault(o => Same(o.Key, chosen) || Same(o.Text, chosen));
-            }
-
-            string key = option.Key ?? throw Miss(
+            string key = OptionKey(options, chosen) ?? throw Miss(
                 $"{label} has no option '{chosen}'. Options: {string.Join(", ", options.Select(o => o.Text is null ? o.Key : $"{o.Key} ({o.Text})"))}.");
             // An option chosen twice (by key and by its text, say) is sent once, so the list is never longer than the
             // field's own options, however long the array given.
@@ -711,6 +869,30 @@ internal sealed partial class InstanceLookup
     }
 
     private static bool IsMiss(McpException ex) => ex.Data.Contains(MissKey);
+
+    private const string MismatchKey = "TeamsWork.InstanceLookup.Mismatch";
+
+    /// <summary>A miss because the name and the address given belong to different people, which no other way of matching may get around.</summary>
+    private static McpException Mismatch(string message)
+    {
+        McpException ex = Miss(message);
+        ex.Data[MismatchKey] = true;
+        return ex;
+    }
+
+    internal static bool IsMismatch(McpException ex) => ex.Data.Contains(MismatchKey);
+
+    private const string UncheckableKey = "TeamsWork.InstanceLookup.Uncheckable";
+
+    /// <summary>A miss because there is no assignee list to look in, so nothing is known about the person either way.</summary>
+    private static McpException Uncheckable(string message)
+    {
+        McpException ex = Miss(message);
+        ex.Data[UncheckableKey] = true;
+        return ex;
+    }
+
+    internal static bool IsUncheckable(McpException ex) => ex.Data.Contains(UncheckableKey);
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 

@@ -22,7 +22,7 @@ or tool output.
 | Tool | Kind | Purpose |
 | --- | --- | --- |
 | `list_tickets` | read | Search / filter / sort / page tickets as summary rows; `select` adds fields; `status` is one exact workflow state |
-| `get_ticket_brief` | read | One ticket in one call: details, `allowedNextStatuses`, who it waits on (`waitingOn`, `idleDays`), latest activity and attachments; `activities=0` for the details alone |
+| `get_ticket_brief` | read | One ticket, or up to five together (`tickets`), in one call: details, `allowedNextStatuses`, who it waits on (`waitingOn`, `idleDays`), latest activity and attachments; `activities=0` for the details alone |
 | `create_ticket` | write | Create a ticket (requestor defaults to the caller) |
 | `update_ticket` | write | Change title, description, assignee, priority, expected date, tags (whole list, or `addTags`/`removeTags`), custom fields |
 | `update_ticket_status` | write | Move a ticket through its workflow (resolve, close, reopen, custom states); a step the workflow doesn't allow is refused with the ones it does |
@@ -50,8 +50,13 @@ Results are shaped for a model that pays for every character. Every `ticket` arg
 (2213 or `#2213`) or a UUID; numbers seen in earlier responses are remembered, so most need no lookup. People
 are `"Name <email>"` strings, times are UTC to the second, long text is cut with a note of how much was left out,
 quoted earlier messages are removed from emailed comments, and internal fields, workflow graphs and file download URLs are
-left out unless asked for. Writes answer with a short acknowledgment (`ok`, `ticketNo`, what `changed`, `actedAs`)
+left out unless asked for. Custom fields are shown by title and list options by text, unless that would be ambiguous.
+Writes answer with a short acknowledgment (`ok`, `ticketNo`, what `changed`, `actedAs`)
 rather than the whole ticket. `list_tickets`' `status` description names the instance's own workflow states.
+
+The tool list is kept plain too: each input has a single type, because Copilot Studio
+[cuts a schema short](https://learn.microsoft.com/microsoft-copilot-studio/mcp-troubleshooting) where one has several.
+An argument of the wrong type, or a missing one, is answered with its name and what it takes.
 
 `get_queue` and `get_ticket_brief` say who each ticket is waiting on: nobody once it is resolved; the requestor (or a
 third party) in a state named for waiting; otherwise whoever didn't write the latest public reply by a person. Private
@@ -67,8 +72,10 @@ public to satisfy a step that records one. A batch takes at most 50 tickets; if 
 minutes, so after that or a restart, preview again. A comment isn't deduplicated, so before previewing a comment again,
 check whether an earlier confirmation already added it (`get_ticket_brief`): it would be added twice.
 
-Writes accept names where the API wants IDs: a person by email or name (looked up in the instance's assignee list),
-a tag category by name, and a custom field by title. Every person is checked against the assignee list: a reference
+Writes accept names where the API wants IDs: a person as results show one (`"Name <email>"`), or by email or name alone,
+looked up in the instance's assignee list; a tag by its text, or as `Category: Tag` when two categories have the same
+text; and a custom field by title. The objects these stand for (`{id, name, email}` and `{text, tagCategoryId}`) work
+too, and someone outside the assignee list has to be given as one, with all three. Every person is checked against the assignee list: a reference
 can't pair one listed person's ID with another email, an outsider can't use a listed person's name, and an assignee must
 be on the list. People outside the list (requestors, people fields) are otherwise accepted as given;
 `Ticketing:ExternalEmailDomains` limits them to your own domains. The hosted server won't start without it, so set it
