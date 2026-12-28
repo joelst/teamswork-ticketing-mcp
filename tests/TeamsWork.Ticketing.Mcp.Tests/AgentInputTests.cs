@@ -508,7 +508,7 @@ public sealed class AgentInputTests
 
         Assert.Equal("North", Assert.Single(kept).Text);
         Assert.Null(warning);
-        Assert.Contains("whole list in 'tags'", unlisted.Message, StringComparison.Ordinal);   // its category is gone too, so it can't be named
+        Assert.EndsWith("for the other, pass the tags to keep in 'tags', without it.", unlisted.Message, StringComparison.Ordinal);   // its category is gone too, so it can't be named
         Assert.Contains("could be two tags", unlisted.Message, StringComparison.Ordinal);   // the ticket still has it, though no category lists it now
         Assert.Empty(plain);                                   // starts with no category, so it can only be that tag
         Assert.Empty(other);                                   // no tag has that text, so it is a category and a tag
@@ -561,7 +561,7 @@ public sealed class AgentInputTests
         string remove = Assert.Throws<McpException>(() => TagEdits.Apply([new("as", "Hardware: Laptop")], [], [text], With(Others))).Message;
         string add = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(text, 0, With($$"""{{Others}},{"text":"Hardware: Laptop","deleted":true}"""))).Message;
 
-        Assert.Contains("For the category's tag, pass the whole list in 'tags' without it; for the other, write 'Assets: Hardware: Laptop'.", remove, StringComparison.Ordinal);
+        Assert.Contains("For the category's tag, no text can name it; for the other, write 'Assets: Hardware: Laptop'.", remove, StringComparison.Ordinal);
         Assert.EndsWith("was deleted from the help desk's tags, so it can't be added.", add, StringComparison.Ordinal);
     }
 
@@ -624,6 +624,183 @@ public sealed class AgentInputTests
         Assert.True(error, text);
         Assert.DoesNotContain(host.Requests, r => r.Method != HttpMethod.Get);
     }
+
+    // What one entry has read, the others go by: here VPN has moved from Network to Security since the tags were cached.
+    [Fact]
+    public async Task One_call_reads_every_tag_by_the_same_list()
+    {
+        int reads = 0;
+        await using ToolHost host = await ToolHost.StartAsync(r =>
+            r.RequestUri!.AbsolutePath.EndsWith("/tags", StringComparison.Ordinal)
+                ? ToolHost.Ok(Interlocked.Increment(ref reads) == 1
+                    ? """{"items":[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"net","text":"Network","tags":[{"text":"VPN"}]}]}"""
+                    : """{"items":[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"net","text":"Network","tags":[]},{"id":"sec","text":"Security","tags":[{"text":"VPN"}]}]}""")
+                : r.Method == HttpMethod.Get && r.RequestUri.AbsolutePath.EndsWith(ToolHost.TicketId, StringComparison.Ordinal)
+                    ? ToolHost.Ok($$$"""{"item":{"id":"{{{ToolHost.TicketId}}}","ticketNo":2213,"title":"T","status":"Open","_ts":1700000000,"tags":["Laptop"]}}""")
+                    : null);
+        await host.CallAsync("list_tag_categories", "{}");
+
+        (bool bulkError, string bulk) = await host.CallAsync(
+            "preview_bulk_update", $$$"""{"tickets":["{{{ToolHost.TicketId}}}"],"set":{"addTags":["VPN"],"removeTags":["Hardware: Laptop"]}}""");
+        (bool error, string text) = await host.CallAsync("update_ticket", $$"""{"ticket":"{{ToolHost.TicketId}}","addTags":["VPN"],"removeTags":["Hardware: Laptop"]}""");
+
+        Assert.False(bulkError, bulk);
+        Assert.Contains("\"sec\"", bulk, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"net\"", bulk, StringComparison.Ordinal);
+        Assert.False(error, text);
+        Assert.Equal("sec/VPN", Tags(host.Written()));
+    }
+
+    // Tags read for this very call needn't be read again; the hosted server starts with nothing cached.
+    [Theory]
+    [InlineData("create_ticket", """{"title":"x","tags":["Network: VPN"]}""")]
+    [InlineData("update_ticket", """{"ticket":"66666666-6666-6666-6666-666666666666","addTags":["Badge"],"removeTags":["Network: Wifi"]}""")]
+    public async Task Tags_not_cached_are_read_once(string tool, string arguments)
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync(tool, arguments);
+
+        Assert.False(error, text);
+        Assert.Single(host.Requests, r => r.Path.EndsWith("/tags", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("""{"id":"hw","text":"Hardware","deleted":true,"tags":[{"text":"Laptop"}]},{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]}""")]   // one deleted and made again
+    [InlineData("""{"id":"hw","text":" Hardware ","tags":[{"text":"Laptop"}]}""")]
+    public void A_category_is_found_however_the_help_desk_has_it(string hardware)
+    {
+        List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>($$"""[{{hardware}},{"id":"lo","text":"Loans","tags":[{"text":"Laptop"}]}]""")!;
+        var text = new TagRef { Text = "Hardware: Laptop" };
+
+        string refused = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(new TagRef { Text = "Laptop" }, 0, categories)).Message;
+        (List<TicketTag> left, _) = TagEdits.Apply([new("hw", "Laptop"), new("lo", "Laptop")], [], [text], categories);
+
+        Assert.Equal("hw", InstanceLookup.MatchTag(text, 0, categories).TagCategoryId);
+        Assert.Equal("lo", Assert.Single(left).TagCategoryId);
+        Assert.Contains("Hardware: Laptop", Suggested(refused));
+    }
+
+    // Without its ID a category can't be written, and a tag of it must not become the next category's.
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    public void A_category_without_an_id_is_never_taken_for_another(string id)
+    {
+        List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>(
+            $$"""[{"id":"{{id}}","text":"Hardware","tags":[]},{"id":"lo","text":"Loans","tags":[{"text":"Laptop"}]}]""")!;
+        var text = new TagRef { Text = "Hardware: Laptop" };
+
+        (List<TicketTag> left, _) = TagEdits.Apply([new("lo", "Laptop")], [], [text], categories);
+
+        Assert.Throws<McpException>(() => InstanceLookup.MatchTag(text, 0, categories));
+        Assert.Single(left);
+    }
+
+    [Fact]
+    public void A_tag_only_a_category_without_an_id_has_is_refused()
+    {
+        List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>("""[{"id":"","text":"Hardware","tags":[{"text":"Laptop"}]}]""")!;
+
+        Assert.Throws<McpException>(() => InstanceLookup.MatchTag(new TagRef { Text = "Laptop" }, 0, categories));
+        Assert.Throws<McpException>(() => InstanceLookup.MatchTag(new TagRef { TagCategoryId = "Hardware", Text = "Laptop" }, 0, categories));
+        Assert.Throws<McpException>(() => TagEdits.Current(JsonDocument.Parse("""["Laptop"]""").RootElement, categories));
+    }
+
+    [Fact]
+    public async Task A_category_without_an_id_is_not_listed_as_none_of_its_tags_can_be_used()
+    {
+        await using ToolHost host = await ToolHost.StartAsync(r => r.RequestUri!.AbsolutePath.EndsWith("/tags", StringComparison.Ordinal)
+            ? ToolHost.Ok("""{"items":[{"id":"","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"lo","text":"Loans","tags":[{"text":"Desk"}]}]}""")
+            : null);
+
+        (bool error, string text) = await host.CallAsync("list_tag_categories", "{}");
+
+        Assert.False(error, text);
+        Assert.Contains("Loans", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Hardware", text, StringComparison.Ordinal);
+    }
+
+    // 'tags' can't keep such a tag either, and could read its text as another category's, so the way out has to leave it out.
+    [Fact]
+    public void A_tag_no_category_lists_is_not_said_to_be_kept_by_the_whole_list()
+    {
+        List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>("""[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]}]""")!;
+
+        string message = Assert.Throws<McpException>(() => TagEdits.Current(JsonDocument.Parse("""["Hardware: Laptop"]""").RootElement, categories)).Message;
+
+        Assert.Contains("in 'tags', without it", message, StringComparison.Ordinal);
+    }
+
+    // ---- People who are listed only in part ---------------------------------------------------------------------------
+
+    // Whose address it is can't be told where the one of that name is listed without one, so the tickets of neither are picked.
+    [Theory]
+    [InlineData("Jane Doe <sam@example.test>", true)]
+    [InlineData("Jane <sam@example.test>", true)]
+    [InlineData("sam@example.test", false)]
+    [InlineData("Sam Example <sam@example.test>", false)]
+    [InlineData("Kim Lee <kim@example.test>", false)]   // listed as given, though another Kim Lee has no address
+    public async Task A_name_listed_without_an_address_is_not_taken_with_another_ones(string who, bool refused)
+    {
+        await using ToolHost host = await PeopleAsync("""{"id":"77777777-7777-7777-7777-777777777777","name":"Jane Doe","email":""},{"id":"99999999-9999-9999-9999-999999999999","name":"Kim Lee","email":"kim@example.test"},{"id":"88888888-8888-8888-8888-888888888888","name":"Kim Lee","email":""}""");
+
+        (bool error, string text) = await host.CallAsync("preview_bulk_update", $$$"""{"filter":{"assignee":"{{{who}}}"},"set":{"priority":"Urgent"}}""");
+
+        Assert.Equal(refused, error);
+        Assert.Contains(refused ? "without an email" : "confirmToken", text, StringComparison.Ordinal);
+    }
+
+    // A requestor needn't be in the list, and there an address alone finds no one, so the refusal names the form that works.
+    [Fact]
+    public async Task A_requestor_listed_without_an_address_can_be_given_in_full()
+    {
+        await using ToolHost host = await PeopleAsync("""{"id":"77777777-7777-7777-7777-777777777777","name":"Jane Doe","email":""}""");
+
+        (bool refused, string why) = await host.CallAsync("create_ticket", """{"title":"x","requestor":"Jane Doe <sam@outside.test>"}""");
+        (bool error, string text) = await host.CallAsync(
+            "create_ticket", """{"title":"x","requestor":{"id":"99999999-9999-9999-9999-999999999999","name":"Jane Doe","email":"sam@outside.test"}}""");
+
+        Assert.True(refused, why);
+        Assert.Contains("for a requestor or people field, id, name, and email together", why, StringComparison.Ordinal);
+        Assert.False(error, text);
+        Assert.Equal("sam@outside.test", host.Written().GetProperty("requestor").GetProperty("email").GetString());
+    }
+
+    // "me" is who is signed in elsewhere (get_queue), so it is not the start of somebody's name.
+    [Theory]
+    [InlineData("preview_bulk_update", """{"filter":{"assignee":"me"},"set":{"priority":"Urgent"}}""")]
+    [InlineData("preview_bulk_update", """{"tickets":["66666666-6666-6666-6666-666666666666"],"set":{"assignee":"Me"}}""")]
+    [InlineData("update_ticket", """{"ticket":"66666666-6666-6666-6666-666666666666","assignee":"me"}""")]
+    [InlineData("create_ticket", """{"title":"x","requestor":"me"}""")]
+    public async Task Me_is_not_part_of_a_name(string tool, string arguments)
+    {
+        await using ToolHost host = await PeopleAsync("""{"id":"77777777-7777-7777-7777-777777777777","name":"Megan Doe","email":"megan@example.test"}""");
+
+        (bool error, string text) = await host.CallAsync(tool, arguments);
+
+        Assert.True(error, text);
+        Assert.Contains("not 'me'", text, StringComparison.Ordinal);
+        Assert.DoesNotContain(host.Requests, r => r.Method != HttpMethod.Get);
+    }
+
+    [Fact]
+    public void An_id_that_is_not_the_listed_persons_is_named_in_the_refusal()
+    {
+        Instance instance = JsonSerializer.Deserialize<Instance>(
+            """{"id":"i","assignees":{"peoples":[{"id":"1","name":"Jane","email":"jane@example.test"},{"id":"2","name":"Jane Smith","email":"smith@example.test"}]}}""")!;
+
+        string message = Assert.Throws<McpException>(() => InstanceLookup.MatchPerson(new UserRef { Id = "2", Name = "Jane" }, "assignee", instance)).Message;
+
+        Assert.Contains("'Jane' with the ID '2' doesn't match anyone", message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A help desk with these people in the assignee list, and one ticket, which is Sam's.</summary>
+    private static Task<ToolHost> PeopleAsync(string people) => ToolHost.StartAsync(r =>
+        r.RequestUri!.AbsolutePath.EndsWith("/instance", StringComparison.Ordinal) ? ToolHost.Ok($$$$"""{"item":{"id":"i","assignees":{"peoples":[{{{{people}}}}]}}}""")
+        : r.Method == HttpMethod.Get && r.RequestUri.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal) ? ToolHost.Ok(
+            $$$"""{"items":[{"id":"{{{ToolHost.TicketId}}}","ticketNo":1,"title":"T","status":"Open","_ts":1700000000,"assignee":{"id":"{{{ToolHost.SamId}}}","name":"Sam Example","email":"sam@example.test"}}],"itemCount":1}""")
+        : null);
 
     /// <summary>A help desk whose tags were just read, and where Assets then got a tag that reads like Hardware's "Laptop".</summary>
     private static async Task<ToolHost> NewTagAsync(string onTicket, bool unreadable = false)

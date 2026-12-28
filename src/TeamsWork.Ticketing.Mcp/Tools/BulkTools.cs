@@ -727,7 +727,8 @@ public sealed partial class BulkTools
             : await lookup.PersonAsync(UserRef.Parse(assigneeText), "set.assignee", assigneeOnly: true);
         ToolValidation.MaxCount(set?.AddTags, "set.addTags", 20);
         ToolValidation.MaxCount(set?.RemoveTags, "set.removeTags", 20);
-        List<TicketTag> addTags = await lookup.TagsAsync(set?.AddTags, "set.addTags") ?? [];
+        List<TagRef> removeTags = set?.RemoveTags?.Select(r => r.AsTagRef()).ToList() ?? [];
+        List<TicketTag> addTags = await lookup.TagsAsync(set?.AddTags, "set.addTags", removeTags) ?? [];
 
         string? text = null;
         bool isPrivate = false;
@@ -747,12 +748,12 @@ public sealed partial class BulkTools
             text,
             isPrivate,
             timezoneOffset);
-        if (plan is { Status: null, Assignee: null, Priority: null, ExpectedDate: null, CommentText: null } && addTags.Count == 0 && set?.RemoveTags is not { Count: > 0 })
+        if (plan is { Status: null, Assignee: null, Priority: null, ExpectedDate: null, CommentText: null } && addTags.Count == 0 && removeTags.Count == 0)
         {
             throw new McpException("Nothing to change: give 'set' (status, assignee, priority, tags or due date) or a 'comment'.");
         }
 
-        return new Change(plan, status, addTags, set?.RemoveTags?.Select(r => r.AsTagRef()).ToList() ?? []);
+        return new Change(plan, status, addTags, removeTags);
     }
 
     /// <summary>The change asked for, with the tag edits, which are worked out per ticket.</summary>

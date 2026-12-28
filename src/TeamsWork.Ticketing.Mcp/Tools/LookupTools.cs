@@ -182,6 +182,12 @@ public sealed class LookupTools
             }
         }));
 
+        // A ticket given twice was read once, and what kept it from being read goes for each.
+        for (int i = 0; i < given.Count; i++)
+        {
+            failed[i] ??= ids[i] is Guid id ? failed[Array.IndexOf(ids, id)] : null;
+        }
+
         if (read.All(b => b is null))
         {
             // The API's failure, if there was one, is what the log should say.

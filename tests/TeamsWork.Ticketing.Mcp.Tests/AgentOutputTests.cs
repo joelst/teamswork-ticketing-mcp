@@ -262,6 +262,21 @@ public sealed class AgentOutputTests
         }
     }
 
+    // Each entry is answered for, also one that names a ticket given before in another way.
+    [Fact]
+    public async Task A_ticket_that_cannot_be_read_is_reported_for_each_way_it_was_given()
+    {
+        await using ToolHost host = await ToolHost.StartAsync(r =>
+            r.RequestUri!.AbsolutePath.EndsWith(Id(1), StringComparison.Ordinal) ? FakeHttpHandler.Json(HttpStatusCode.Forbidden, "{}") : Desk(r));
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", $$"""{"tickets":["1","{{Id(1)}}","2"],"activities":0}""");
+
+        Assert.False(error, text);
+        JsonElement result = JsonDocument.Parse(text).RootElement;
+        Assert.Equal(2, Assert.Single(result.GetProperty("items").EnumerateArray()).GetProperty("ticketNo").GetInt32());
+        Assert.Equal(["1", Id(1)], result.GetProperty("errors").EnumerateArray().Select(e => e.GetProperty("ticket").GetString()));
+    }
+
     // Without quota left the prefix can't be checked, but the number alone, which that refusal asks for, would do no better.
     [Theory]
     [InlineData("""{"ticket":"OPS-5"}""")]

@@ -61,12 +61,13 @@ internal static class TagEdits
                 throw Unrecognised();
             }
 
-            var owners = categories.Where(c => c.Id is not null && (c.Tags ?? []).Any(t => Same(t.Text, text))).ToList();
+            var owners = categories.Where(c => !string.IsNullOrWhiteSpace(c.Id) && (c.Tags ?? []).Any(t => Same(t.Text, text))).ToList();
             current.Add(owners.Count switch
             {
                 1 => new TicketTag(owners[0].Id!, text),
                 0 => throw InstanceLookup.TagMiss(
-                    $"The ticket has the tag '{text}', which no tag category lists, so it can't be kept for certain. Pass the whole list in 'tags' instead."),
+                    $"The ticket has the tag '{text}', which no tag category lists, so a change to its tags can't keep it. If it may go, pass the tags to " +
+                    "keep in 'tags', without it; if not, add it to a tag category in Ticketing first."),
                 _ => throw new McpException(
                     $"The ticket has the tag '{text}', which is in more than one category ({string.Join(", ", owners.Select(c => c.Text ?? c.Id))}), so " +
                     "which one is meant isn't known. Pass the whole list in 'tags' instead (list_tag_categories lists the categories)."),
@@ -94,12 +95,13 @@ internal static class TagEdits
             {
                 if (current.Find(t => Same(t.Text, whole)) is TicketTag literal)
                 {
-                    string Way(string? categoryId, string text) =>
+                    string Way(string? categoryId, string text, string otherwise) =>
                         categories.FirstOrDefault(c => c.Id == categoryId) is TagCategory its && WithCategory(its, text, categories, current) is string way
-                            ? $"write {way}" : "pass the whole list in 'tags' without it";
+                            ? $"write {way}" : otherwise;
                     throw new McpException(
                         $"removeTags[{i}] '{whole.Trim()}' could be two tags: the ticket has one with that text, which the help desk no longer lists, and it also reads as a " +
-                        $"category and its tag. For the category's tag, {Way(qualified.TagCategoryId, qualified.Text!)}; for the other, {Way(literal.TagCategoryId, literal.Text)}.");
+                        $"category and its tag. For the category's tag, {Way(qualified.TagCategoryId, qualified.Text!, "no text can name it")}; " +
+                        $"for the other, {Way(literal.TagCategoryId, literal.Text, "pass the tags to keep in 'tags', without it")}.");
                 }
 
                 r = qualified;
@@ -168,7 +170,8 @@ internal static class TagEdits
     /// <param name="onTicket">The tags of the ticket the text is for, none of which it may be (see <see cref="Apply"/>).</param>
     internal static string? WithCategory(TagCategory category, string text, IReadOnlyList<TagCategory> categories, IReadOnlyList<TicketTag>? onTicket = null)
     {
-        IEnumerable<string> ways = new[] { ": ", ":", ":  " }.SelectMany(colon => new[] { category.Text, category.Id }.OfType<string>().Select(name => $"{name}{colon}{text}"));
+        IEnumerable<string> ways = new[] { ": ", ":", ":  " }.SelectMany(colon =>
+            new[] { category.Text?.Trim(), category.Id }.Where(name => !string.IsNullOrEmpty(name)).Select(name => $"{name}{colon}{text}"));
         string? clear = ways.FirstOrDefault(whole =>
             !IsListed(whole, categories) && onTicket?.Any(t => Same(t.Text, whole)) != true &&
             InstanceLookup.Qualified(whole, categories) is TagRef read && read.TagCategoryId == category.Id && Same(read.Text, text));
@@ -183,7 +186,7 @@ internal static class TagEdits
     internal static string WithEachCategory(
         IEnumerable<TagCategory> owners, string text, IReadOnlyList<TagCategory> categories, IReadOnlyList<TicketTag>? onTicket, string otherwise)
     {
-        var ways = owners.Select(c => (Name: c.Text ?? c.Id, Way: WithCategory(c, text, categories, onTicket))).ToList();
+        var ways = owners.Select(c => (Name: string.IsNullOrWhiteSpace(c.Text) ? c.Id : c.Text.Trim(), Way: WithCategory(c, text, categories, onTicket))).ToList();
         string written = string.Join(" or ", ways.Where(w => w.Way is not null)
             .Select(w => w.Way!.StartsWith($"'{w.Name}:", StringComparison.Ordinal) ? w.Way : $"{w.Way} ({w.Name})"));
         string unwritten = string.Join(", ", ways.Where(w => w.Way is null).Select(w => w.Name));

@@ -52,7 +52,8 @@ internal sealed partial class InstanceLookup
         return await WithInstanceAsync(instance => ResolvePerson(person, paramName, instance, assigneeOnly, _externalDomains));
     }
 
-    public async Task<List<TicketTag>?> TagsAsync(IReadOnlyList<TagRef>? tags, string paramName = "tags")
+    /// <param name="removed">The tags the same call takes off, so that both are read by one list (see <see cref="CategoriesForAsync"/>).</param>
+    public async Task<List<TicketTag>?> TagsAsync(IReadOnlyList<TagRef>? tags, string paramName = "tags", IReadOnlyList<TagRef>? removed = null)
     {
         if (tags is null)
         {
@@ -65,7 +66,7 @@ internal sealed partial class InstanceLookup
         }
 
         // Deleted categories too, though none of their tags can be added: a text that was a tag of one isn't another's.
-        IReadOnlyList<TagCategory> categories = await CategoriesForAsync(tags);
+        IReadOnlyList<TagCategory> categories = await CategoriesForAsync([.. tags, .. removed ?? []]);
         try
         {
             return tags.Select((t, i) => MatchTag(t, i, categories, paramName)).ToList();
@@ -120,10 +121,12 @@ internal sealed partial class InstanceLookup
     /// The tag categories, deleted ones too, for reading the tags <paramref name="given"/>. A text the cached list doesn't have
     /// may be a tag added since. If it would be taken for a category and its tag, that is another tag, so the list is read from
     /// the API first: the cache re-reads only once in 30 seconds, and refusing instead would refuse the very text an error
-    /// just said to write. Any other such text can only be refused, so for that the cache's own re-read is enough.
+    /// just said to write. A list that wasn't cached has just been read, so it will do. Any other such text can only be
+    /// refused, so for that the cache's own re-read is enough.
     /// </summary>
     private async Task<IReadOnlyList<TagCategory>> CategoriesForAsync(IReadOnlyList<TagRef> given)
     {
+        bool cached = _cache.HasTagCategories;
         IReadOnlyList<TagCategory> categories = await CategoriesAsync(refresh: false);
         if (_tagsRead is not null || !given.Any(t => IsUnlistedText(t, categories)))
         {
@@ -132,7 +135,7 @@ internal sealed partial class InstanceLookup
 
         if (given.Any(t => IsUnlistedText(t, categories) && Qualified(t.Text!.Trim(), categories) is not null))
         {
-            return _tagsRead = (await _client.ListTagCategoriesAsync(_cancellationToken)).Items ?? [];
+            return _tagsRead = cached ? (await _client.ListTagCategoriesAsync(_cancellationToken)).Items ?? [] : categories;
         }
 
         return await CategoriesAsync(refresh: true);
@@ -296,6 +299,12 @@ internal sealed partial class InstanceLookup
 
         List<Persona> people = AssigneesOf(instance);
 
+        // Taken for the start of a name, it would be whoever is called Megan.
+        if (id is null && email is null && Same(name, "me") && !people.Any(p => Same(p.Name, name)))
+        {
+            throw new McpException($"'{paramName}' takes a person's email or name, not 'me'. whoami tells who is signed in.");
+        }
+
         bool Matches(Persona p, bool partialName) =>
             (id is null || SameId(p.Id, id)) &&
             (email is null || Same(p.Email, email)) &&
@@ -322,9 +331,17 @@ internal sealed partial class InstanceLookup
                 throw Mismatch($"'{paramName}': {namesake.Name} is {namesake.Email} in the assignee list, not '{email}'. " +
                     $"If you mean whoever has {email}, give the email alone or, for a requestor or people field, id, name, and email together.");
             }
+
+            // Someone listed without an email can't be picked, but the name is theirs, and whose the address is can't be told.
+            if ((instance.Assignees?.Peoples ?? []).FirstOrDefault(p => Blank(p.Email) is null && Blank(p.Name) is string listedName &&
+                (StartsAWord(listedName, name) || NameSkeletons(listedName).Overlaps(skeletons))) is { } partly)
+            {
+                throw Mismatch($"'{paramName}': {partly.Name} is in the assignee list without an email, so whether {email} is theirs can't be checked. " +
+                    $"If you mean whoever has {email}, give the email alone or, for a requestor or people field, id, name, and email together.");
+            }
         }
 
-        string wanted = email ?? name ?? id!;
+        string wanted = (email ?? name) is not string text ? id! : id is null ? text : $"{text}' with the ID '{id}";
         return found.Count switch
         {
             1 => new TicketUser(found[0].Id!, found[0].Name!, found[0].Email!),
@@ -440,9 +457,9 @@ internal sealed partial class InstanceLookup
     /// removing both ask with the deleted categories too, so that a text means the same tag in either.
     /// </summary>
     internal static TagRef? Qualified(string text, IEnumerable<TagCategory> categories) =>
-        categories.Where(c => c.Id is not null)
-            .SelectMany(c => new[] { (Name: c.Id, IsId: true, Category: c), (Name: c.Text, IsId: false, Category: c) })
-            .Where(n => !string.IsNullOrEmpty(n.Name) && text.StartsWith(n.Name + ":", StringComparison.OrdinalIgnoreCase) && Blank(text[(n.Name.Length + 1)..]) is not null)
+        categories.Where(c => Blank(c.Id) is not null)
+            .SelectMany(c => new[] { (Name: c.Id, IsId: true, Category: c), (Name: Blank(c.Text), IsId: false, Category: c) })
+            .Where(n => n.Name is not null && text.StartsWith(n.Name + ":", StringComparison.OrdinalIgnoreCase) && Blank(text[(n.Name.Length + 1)..]) is not null)
             .OrderByDescending(n => n.Name!.Length).ThenByDescending(n => n.IsId).ThenBy(n => n.Category.Deleted == true)
             .Select(n => new TagRef { TagCategoryId = n.Category.Id, Text = text[(n.Name!.Length + 1)..].Trim() })
             .FirstOrDefault();
@@ -457,11 +474,12 @@ internal sealed partial class InstanceLookup
     /// </summary>
     internal static TicketTag MatchTag(TagRef tag, int index, IReadOnlyList<TagCategory> categories, string paramName = "tags")
     {
-        List<TagCategory> active = categories.Where(c => c.Deleted != true).ToList();
+        // Without its ID a category can't be written.
+        List<TagCategory> active = categories.Where(c => c.Deleted != true && Blank(c.Id) is not null).ToList();
         if (Blank(tag.TagCategoryId) is null)
         {
             string text = ToolValidation.RequireText(tag.Text, $"{paramName}[{index}].text", QualifiedTagChars);
-            bool Has(TagCategory c, string wanted) => c.Id is not null && (c.Tags ?? []).Any(t => t.Deleted != true && Same(t.Text, wanted));
+            bool Has(TagCategory c, string wanted) => (c.Tags ?? []).Any(t => t.Deleted != true && Same(t.Text, wanted));
             List<TagCategory> owners = active.Where(c => Has(c, text)).ToList();
 
             // A text that was a tag itself is read as that when it is removed, so here it isn't taken for another category's.
@@ -482,7 +500,7 @@ internal sealed partial class InstanceLookup
             {
                 1 => MatchTag(new TagRef { TagCategoryId = owners[0].Id, Text = text }, index, categories, paramName),
                 0 when listed => throw Miss($"'{paramName}[{index}].text' '{text}' was deleted from the help desk's tags, so it can't be added.{Instead()}"),
-                0 when qualified is not null && categories.FirstOrDefault(c => c.Id == qualified.TagCategoryId) is { Deleted: true } gone => throw Miss(
+                0 when qualified is not null && active.All(c => c.Id != qualified.TagCategoryId) && categories.First(c => c.Id == qualified.TagCategoryId) is var gone => throw Miss(
                     $"'{paramName}[{index}].text' '{text}' names the tag '{qualified.Text}' of the category '{gone.Text}', which was deleted, so it can't be added.{Instead()}"),
                 0 when qualified is not null => MatchTag(qualified, index, categories, paramName),
                 0 => throw Miss($"'{paramName}[{index}].text' '{text}' isn't a tag in any category. list_tag_categories lists them."),

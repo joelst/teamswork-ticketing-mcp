@@ -282,7 +282,7 @@ public sealed class TicketTools
             {
                 // The API replaces the whole list, so the ticket's tags are read and changed here. Another change made
                 // between the read and the write would be overwritten, as with any update of the whole list.
-                List<TicketTag> toAdd = await lookup.TagsAsync(addTags, "addTags") ?? [];
+                List<TicketTag> toAdd = await lookup.TagsAsync(addTags, "addTags", removeTags) ?? [];
                 Ticket existing = await _client.GetTicketAsync(id, includeHtml: false, timezoneOffset, cancellationToken);
                 _cache.Seen(existing);
                 IReadOnlyList<TagCategory> categories = await lookup.TagCategoriesAsync(removeTags ?? []);
