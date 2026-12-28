@@ -115,16 +115,6 @@ internal static class StatusDescriptions
         }
 
         status["description"] = text;
-        return new Tool
-        {
-            Name = tool.Name,
-            Title = tool.Title,
-            Description = tool.Description,
-            InputSchema = JsonSerializer.SerializeToElement(schema),
-            OutputSchema = tool.OutputSchema,
-            Annotations = tool.Annotations,
-            Icons = tool.Icons,
-            Meta = tool.Meta,
-        };
+        return InputShapes.WithInputs(tool, schema);
     }
 }

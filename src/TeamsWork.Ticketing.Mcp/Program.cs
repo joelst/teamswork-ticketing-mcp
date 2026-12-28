@@ -466,13 +466,16 @@ static void AddTools(IMcpServerBuilder mcp) =>
         .WithTools<AttachmentTools>()
         .WithTools<InstanceTools>()
         .WithInstanceStates()
-        // A ticket number sent as a JSON number (2213, not "2213") is taken as the string it stands for, and a call
-        // missing a required argument is told which, rather than failing to bind with a generic error. A failure written
-        // for the agent is answered as one, not logged as an unhandled exception.
+        .WithPlainInputs()
+        // A ticket number sent as a JSON number (2213, not "2213") is taken as the string it stands for, and a person or a
+        // tag as text as the object it stands for. A call missing a required argument, or with one of the wrong type, is
+        // told which, rather than failing to bind with a generic error. A failure written for the agent is answered as
+        // one, not logged as an unhandled exception.
         .WithRequestFilters(filters => filters
             .AddCallToolFilter(ExpectedToolErrors.Filter)
             .AddCallToolFilter(TicketArguments.Filter)
-            .AddCallToolFilter(RequiredArguments.Filter));
+            .AddCallToolFilter(RequiredArguments.Filter)
+            .AddCallToolFilter(WrongArguments.Filter));
 
 static void ConfigureServerOptions(ModelContextProtocol.Server.McpServerOptions options)
 {

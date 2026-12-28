@@ -133,12 +133,12 @@ public sealed class TicketTools
         [Description("Short ticket title.")] string title,
         [Description("Plain-text description. Use descriptionHtml instead for formatting.")] string? description = null,
         [Description("HTML description, used when 'description' isn't given. Script, forms, images and styles are removed; link a screenshot with add_ticket_link_attachments.")] string? descriptionHtml = null,
-        [Description("Who raised it (default: the caller). An email or name from the assignee list is enough; for anyone else pass id, name and email. For the email-to-ticket flow, put their email in all three.")] UserRef? requestor = null,
+        [Description("Who raised it (default: the caller): email or name alone for someone in the assignee list; id, name and email for anyone else. For the email-to-ticket flow, put their email in all three.")] UserRef? requestor = null,
         [Description("Assignee: an email or name from the assignee list.")] UserRef? assignee = null,
         [Description("Low, Medium, Important, or Urgent.")] string? priority = null,
         [Description("Due date, YYYY-MM-DD.")] string? expectedDate = null,
-        [Description("Tags to apply.")] IReadOnlyList<TagRef>? tags = null,
-        [Description("Custom field values keyed by field ID or title (get_instance section 'customFields'): text or YYYY-MM-DD string, toggle boolean, list option keys or texts, people as {id,name,email} or an email.")] Dictionary<string, JsonElement>? customFields = null,
+        [Description("Tags to apply, by text.")] IReadOnlyList<TagRef>? tags = null,
+        [Description("Custom field values keyed by field ID or title (get_instance section 'customFields'): text or YYYY-MM-DD string, toggle boolean, list option keys or texts, people as an email, a name or {id,name,email}.")] Dictionary<string, JsonElement>? customFields = null,
         [Description(DateFilterText.TimezoneOffset)] int? timezoneOffset = null,
         CancellationToken cancellationToken = default)
     {
@@ -239,7 +239,7 @@ public sealed class TicketTools
         [Description("New title.")] string? title = null,
         [Description("New plain-text description.")] string? description = null,
         [Description("New HTML description, used when 'description' isn't given. Script, forms, images and styles are removed.")] string? descriptionHtml = null,
-        [Description("New requestor: an email or name from the assignee list, or id, name and email for anyone else.")] UserRef? requestor = null,
+        [Description("New requestor: email or name alone for someone in the assignee list; id, name and email for anyone else.")] UserRef? requestor = null,
         [Description("New assignee: an email or name from the assignee list.")] UserRef? assignee = null,
         [Description("Low, Medium, Important, or Urgent.")] string? priority = null,
         [Description("New due date, YYYY-MM-DD.")] string? expectedDate = null,
@@ -389,8 +389,7 @@ public sealed class TicketTools
             ActingUser actor = await _actingUser.GetActingUserAsync(cancellationToken);
             Guid id = await Refs.ResolveAsync(ticket, timezoneOffset, cancellationToken);
 
-            UserRef person = who.Contains('@', StringComparison.Ordinal) ? new UserRef(Email: who) : new UserRef(Name: who);
-            TicketUser? resolved = await new InstanceLookup(_client, _cache, timezoneOffset, cancellationToken, _options.ExternalEmailDomainSet()).PersonAsync(person, "assignee", assigneeOnly: true);
+            TicketUser? resolved = await new InstanceLookup(_client, _cache, timezoneOffset, cancellationToken, _options.ExternalEmailDomainSet()).PersonAsync(UserRef.Parse(who), "assignee", assigneeOnly: true);
 
             Ticket updated = await _client.UpdateTicketAsync(id, new TicketWrite { Assignee = resolved }, actor.ToTicketUser(), includeHtml: false, timezoneOffset, cancellationToken);
             _cache.Seen(updated);

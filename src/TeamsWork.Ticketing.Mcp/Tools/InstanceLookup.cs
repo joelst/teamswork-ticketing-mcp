@@ -275,6 +275,12 @@ internal sealed partial class InstanceLookup
             found = people.Where(p => Matches(p, partialName: true)).ToList();
         }
 
+        if (found.Count == 0 && email is not null && name is not null && people.Find(p => Same(p.Email, email)) is { } listed)
+        {
+            // Not whose name goes with the address: one of the two is wrong, and which isn't guessed.
+            throw Miss($"'{paramName}': {email} is {listed.Name} in the assignee list, not '{name}'. Give the email alone if that is who you mean.");
+        }
+
         string wanted = email ?? name ?? id!;
         return found.Count switch
         {
@@ -385,6 +391,28 @@ internal sealed partial class InstanceLookup
         name.Split([' ', '-', '.', ','], StringSplitOptions.RemoveEmptyEntries).Any(w => w.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
+    /// A tag written with its category, "Category: Tag" (the category by name or ID), or null when the text doesn't start
+    /// with a category. For a text that isn't a tag as it stands: one with a colon of its own comes first.
+    /// </summary>
+    internal static TagRef? Qualified(string text, IEnumerable<TagCategory> categories)
+    {
+        TagRef? best = null;
+        int longest = 0;
+        foreach (TagCategory category in categories.Where(c => c.Id is not null))
+        {
+            foreach (string name in new[] { category.Text, category.Id }.OfType<string>().Where(n => n.Length > longest))
+            {
+                if (text.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase) && Blank(text[(name.Length + 1)..]) is string rest)
+                {
+                    (best, longest) = (new TagRef { TagCategoryId = category.Id, Text = rest }, name.Length);
+                }
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>
     /// Accepts a category ID or name, and a tag's text in any case; returns the canonical ID and text. The category may be
     /// left out when exactly one category has a tag with that text.
     /// </summary>
@@ -400,10 +428,11 @@ internal sealed partial class InstanceLookup
             return owners.Count switch
             {
                 1 => MatchTag(tag with { TagCategoryId = owners[0].Id }, index, categories, paramName),
+                0 when Qualified(text, categories.Where(c => c.Deleted != true)) is TagRef qualified => MatchTag(qualified, index, categories, paramName),
                 0 => throw Miss($"'{paramName}[{index}].text' '{text}' isn't a tag in any category. list_tag_categories lists them."),
                 _ => throw new McpException(
                     $"'{paramName}[{index}].text' '{text}' is a tag in more than one category ({string.Join(", ", owners.Select(c => c.Text ?? c.Id))}); " +
-                    "pass tagCategoryId too."),
+                    $"write it as {string.Join(" or ", owners.Select(c => $"'{c.Text ?? c.Id}: {text}'"))}."),
             };
         }
 
@@ -577,14 +606,13 @@ internal sealed partial class InstanceLookup
     }
 
     /// <summary>
-    /// Each entry is resolved by <see cref="ResolvePerson"/>, like a requestor. A bare email string is shorthand for
-    /// {email}.
+    /// Each entry is resolved by <see cref="ResolvePerson"/>, like a requestor, and can be text like any person.
     /// </summary>
     private static JsonElement CheckPeopleValue(CustomField field, JsonElement value, string label, Instance instance, IReadOnlySet<string>? externalDomains)
     {
         if (value.ValueKind != JsonValueKind.Array)
         {
-            throw new McpException($"{label} takes an array of people, each an email or {{\"id\",\"name\",\"email\"}}.");
+            throw new McpException($"{label} takes an array of people, each an email, a name or {{\"id\",\"name\",\"email\"}}.");
         }
 
         RequireSingleIfNotMultiple(field, value, label);
@@ -597,9 +625,9 @@ internal sealed partial class InstanceLookup
             string param = $"customFields.{field.Title ?? field.Id}[{index++}]";
             UserRef person = entry.ValueKind switch
             {
-                JsonValueKind.String => new UserRef(Email: entry.GetString()),
+                JsonValueKind.String => UserRef.Parse(entry.GetString()!),
                 JsonValueKind.Object => ReadPerson(entry),
-                _ => throw new McpException($"{param} must be an email or {{\"id\",\"name\",\"email\"}}."),
+                _ => throw new McpException($"{param} must be an email, a name or {{\"id\",\"name\",\"email\"}}."),
             };
 
             people.Add(ResolvePerson(person, param, instance, assigneeOnly: false, externalDomains));

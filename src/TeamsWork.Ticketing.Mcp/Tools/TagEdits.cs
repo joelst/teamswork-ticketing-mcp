@@ -83,8 +83,12 @@ internal static class TagEdits
     public static (List<TicketTag> Tags, string? Warning) Apply(
         List<TicketTag> current, IReadOnlyList<TicketTag> add, IReadOnlyList<TagRef> remove, IReadOnlyList<TagCategory> categories)
     {
-        var removals = remove.Select((r, i) =>
+        var removals = remove.Select((given, i) =>
         {
+            // "Category: Tag" names both, unless the ticket has a tag with that very text.
+            TagRef r = string.IsNullOrWhiteSpace(given.TagCategoryId) && given.Text is string whole && !current.Any(t => Same(t.Text, whole))
+                ? InstanceLookup.Qualified(whole.Trim(), categories) ?? given
+                : given;
             string text = ToolValidation.RequireText(r.Text, $"removeTags[{i}].text", 256);
             string? category = string.IsNullOrWhiteSpace(r.TagCategoryId) ? null : CategoryId(r.TagCategoryId.Trim(), $"removeTags[{i}].tagCategoryId", categories);
             return (Text: text, Category: category);
@@ -102,7 +106,7 @@ internal static class TagEdits
             {
                 throw new McpException(
                     $"The ticket has '{text}' in more than one category ({string.Join(", ", owners.Select(id => categories.FirstOrDefault(c => c.Id == id)?.Text ?? id))}); " +
-                    "pass removeTags with its tagCategoryId to say which.");
+                    $"write it as 'Category: {text}' to say which.");
             }
         }
 

@@ -503,15 +503,15 @@ public sealed class QueueTools
 
     internal static async Task<TicketUser> FindPersonAsync(TicketingClient client, InstanceCache cache, string who, string paramName, int? timezoneOffset, CancellationToken cancellationToken)
     {
-        bool email = who.Contains('@', StringComparison.Ordinal);
+        UserRef person = UserRef.Parse(who);
         var lookup = new InstanceLookup(client, cache, timezoneOffset, cancellationToken);
         try
         {
-            return (await lookup.PersonAsync(email ? new UserRef(Email: who) : new UserRef(Name: who), paramName, assigneeOnly: true))!;
+            return (await lookup.PersonAsync(person, paramName, assigneeOnly: true))!;
         }
-        catch (McpException) when (email)
+        catch (McpException) when (person.Email is not null)
         {
-            string address = ToolValidation.RequireEmail(who, paramName);
+            string address = ToolValidation.RequireEmail(person.Email, paramName);
             return new TicketUser(address, address, address);
         }
     }

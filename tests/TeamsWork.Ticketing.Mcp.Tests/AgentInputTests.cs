@@ -1,0 +1,416 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using ModelContextProtocol;
+using ModelContextProtocol.Client;
+using ModelContextProtocol.Protocol;
+using TeamsWork.Ticketing.Mcp.Ticketing;
+using TeamsWork.Ticketing.Mcp.Ticketing.Models;
+using TeamsWork.Ticketing.Mcp.Tools;
+
+namespace TeamsWork.Ticketing.Mcp.Tests;
+
+/// <summary>
+/// The hosted server over a made-up help desk, called the way an agent calls it, so what is tested is what a client sends
+/// and gets: the tool list, binding, the filters around a call, and the requests that reach the Ticketing API.
+/// </summary>
+internal sealed class ToolHost : IAsyncDisposable
+{
+    public const string TicketId = "66666666-6666-6666-6666-666666666666";
+    public const string JaneId = "77777777-7777-7777-7777-777777777777";
+    public const string SamId = "88888888-8888-8888-8888-888888888888";
+
+    public const string Instance =
+        $$$$"""
+        {"item":{"id":"i","assignees":{"peoples":[
+          {"id":"{{{{JaneId}}}}","name":"Jane Doe","email":"jane@example.test"},
+          {"id":"{{{{SamId}}}}","name":"Sam Example","email":"sam@example.test"}]}}}
+        """;
+
+    // VPN is a tag in both categories; Network and Badge in one each. "Site: North" is a tag with a colon of its own.
+    public const string Tags =
+        """
+        {"items":[
+          {"id":"net","text":"Network","tags":[{"text":"VPN"},{"text":"Wifi"},{"text":"Site: North"}]},
+          {"id":"acc","text":"Access","tags":[{"text":"VPN"},{"text":"Badge"}]}]}
+        """;
+
+    private readonly McpServerFactory _factory;
+    private readonly WebApplicationFactory<Program> _server;
+
+    public LogCollector Log { get; } = new();
+
+    public ConcurrentQueue<(HttpMethod Method, string Path, string? Body)> Requests { get; } = new();
+
+    public McpClient Client { get; private set; } = null!;
+
+    private ToolHost(Func<HttpRequestMessage, HttpResponseMessage?>? api, Dictionary<string, string>? settings)
+    {
+        // People from outside.test may be requestors, so refusing one named in text isn't the domain rule's doing.
+        _factory = new McpServerFactory { Settings = new(settings ?? []) { ["Ticketing:ExternalEmailDomains"] = "outside.test" } };
+        _server = _factory.WithWebHostBuilder(b =>
+        {
+            b.ConfigureLogging(l => l.AddProvider(Log));
+            b.ConfigureTestServices(s => s.AddHttpClient<TicketingClient>().ConfigurePrimaryHttpMessageHandler(() => new Api(this, api)));
+        });
+    }
+
+    public static async Task<ToolHost> StartAsync(Func<HttpRequestMessage, HttpResponseMessage?>? api = null, Dictionary<string, string>? settings = null)
+    {
+        var host = new ToolHost(api, settings);
+        HttpClient http = host._server.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", McpServerFactory.UserToken());
+        host.Client = await McpClient.CreateAsync(
+            new HttpClientTransport(
+                new HttpClientTransportOptions { Endpoint = new Uri(http.BaseAddress!, "mcp"), Name = "host" }, http, loggerFactory: null, ownsHttpClient: true),
+            cancellationToken: TestContext.Current.CancellationToken);
+        return host;
+    }
+
+    public async Task<(bool Error, string Text)> CallAsync(string tool, string arguments)
+    {
+        CallToolResult result = await Client.CallToolAsync(
+            tool, JsonSerializer.Deserialize<Dictionary<string, object?>>(arguments)!, cancellationToken: TestContext.Current.CancellationToken);
+        return (result.IsError == true, string.Join(" ", result.Content.OfType<TextContentBlock>().Select(c => c.Text)));
+    }
+
+    /// <summary>The ticket fields of the one write that reached the API.</summary>
+    public JsonElement Written() =>
+        JsonDocument.Parse(Assert.Single(Requests, r => r.Method != HttpMethod.Get).Body!).RootElement.GetProperty("ticket");
+
+    public static HttpResponseMessage Ok(string json) => FakeHttpHandler.Json(HttpStatusCode.OK, json);
+
+    public async ValueTask DisposeAsync()
+    {
+        await Client.DisposeAsync();
+        await _server.DisposeAsync();
+        await _factory.DisposeAsync();
+    }
+
+    private sealed class Api(ToolHost host, Func<HttpRequestMessage, HttpResponseMessage?>? answer) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            host.Requests.Enqueue((request.Method, path, request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken)));
+            return answer?.Invoke(request)
+                ?? (path.EndsWith("/instance", StringComparison.Ordinal) ? Ok(Instance)
+                    : path.EndsWith("/tags", StringComparison.Ordinal) ? Ok(Tags)
+                    : path.EndsWith("/activities", StringComparison.Ordinal) || path.EndsWith("/attachments", StringComparison.Ordinal) ||
+                      (request.Method == HttpMethod.Get && path.EndsWith("/tickets", StringComparison.Ordinal)) ? Ok("""{"items":[],"itemCount":0}""")
+                    : Ok($$$"""{"item":{"id":"{{{TicketId}}}","ticketNo":2213,"title":"T","status":"Open","tags":["Wifi"]}}"""));
+        }
+    }
+}
+
+/// <summary>People and tags given as plain text, what the tool list says about them, and arguments of the wrong type.</summary>
+public sealed class AgentInputTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    // ---- People and tags as text ------------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("\"jane@example.test\"")]
+    [InlineData("\"Jane Doe\"")]
+    [InlineData("\"jane\"")]
+    [InlineData("\"Jane Doe <jane@example.test>\"")]
+    [InlineData("\" Jane Doe < JANE@example.test > \"")]
+    [InlineData("\"<jane@example.test>\"")]
+    [InlineData("{\"email\":\"jane@example.test\"}")]
+    [InlineData("{\"name\":\"Jane Doe\",\"email\":\"jane@example.test\"}")]
+    public async Task A_person_can_be_given_as_text_or_as_an_object(string person)
+    {
+        foreach (string field in new[] { "assignee", "requestor" })
+        {
+            await using ToolHost host = await ToolHost.StartAsync();
+
+            (bool error, string text) = await host.CallAsync("update_ticket", $$"""{"ticket":"{{ToolHost.TicketId}}","{{field}}":{{person}}}""");
+
+            Assert.False(error, text);
+            Assert.Equal(ToolHost.JaneId, host.Written().GetProperty(field).GetProperty("id").GetString());
+            Assert.Equal("jane@example.test", host.Written().GetProperty(field).GetProperty("email").GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData("assign_ticket", """{"ticket":"66666666-6666-6666-6666-666666666666","assignee":"Jane Doe <jane@example.test>"}""")]
+    [InlineData("create_ticket", """{"title":"x","assignee":"Jane Doe <jane@example.test>"}""")]
+    public async Task Every_tool_takes_a_person_the_way_results_show_one(string tool, string arguments)
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync(tool, arguments);
+
+        Assert.False(error, text);
+        Assert.Equal(ToolHost.JaneId, host.Written().GetProperty("assignee").GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task A_queue_can_be_asked_for_by_a_person_as_results_show_one()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync("get_queue", """{"who":"Jane Doe <jane@example.test>"}""");
+        (bool outsideError, string outside) = await host.CallAsync("get_queue", """{"who":"Pat Outside <pat@outside.test>","role":"requestor"}""");
+
+        Assert.False(error, text);
+        Assert.Contains("Jane Doe <jane@example.test>", text, StringComparison.Ordinal);
+        Assert.False(outsideError, outside);   // someone off the list is matched by address, as with the address alone
+        Assert.Contains("pat@outside.test", outside, StringComparison.Ordinal);
+    }
+
+    // Text is only ever looked up: it can't bring in someone from outside, or put one person's name on another's address.
+    [Theory]
+    [InlineData("requestor", "\"pat@outside.test\"", "doesn't match anyone")]
+    [InlineData("requestor", "\"Pat Outside <pat@outside.test>\"", "doesn't match anyone")]
+    [InlineData("requestor", "\"Jane Doe <pat@outside.test>\"", "doesn't match anyone")]
+    [InlineData("assignee", "\"Pat Outside <pat@outside.test>\"", "doesn't match anyone")]
+    [InlineData("assignee", "\"Sam Example <jane@example.test>\"", "jane@example.test is Jane Doe in the assignee list, not 'Sam Example'")]
+    [InlineData("assignee", "\"\"", "needs an email, a name")]
+    [InlineData("assignee", "{\"id\":\"99999999-9999-9999-9999-999999999999\",\"name\":\"Pat Outside\",\"email\":\"pat@outside.test\"}", "isn't in the instance's assignee list")]
+    public async Task A_person_who_is_not_matched_is_refused_and_nothing_is_written(string field, string person, string expected)
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync("update_ticket", $$"""{"ticket":"{{ToolHost.TicketId}}","{{field}}":{{person}}}""");
+
+        Assert.True(error, text);
+        Assert.Contains(expected, text, StringComparison.Ordinal);
+        Assert.Contains($"'{field}'", text, StringComparison.Ordinal);
+        Assert.DoesNotContain(host.Requests, r => r.Method != HttpMethod.Get);
+    }
+
+    [Fact]
+    public async Task Someone_outside_the_list_can_still_be_the_requestor_as_an_object()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync(
+            "create_ticket", """{"title":"x","requestor":{"id":"pat@outside.test","name":"pat@outside.test","email":"pat@outside.test"}}""");
+
+        Assert.False(error, text);
+        Assert.Equal("pat@outside.test", host.Written().GetProperty("requestor").GetProperty("id").GetString());
+    }
+
+    [Theory]
+    [InlineData("""["Badge"]""", "acc/Badge")]
+    [InlineData("""["badge",{"text":"Wifi"}]""", "acc/Badge net/Wifi")]
+    [InlineData("""["Network: VPN"]""", "net/VPN")]
+    [InlineData("""["access:vpn"]""", "acc/VPN")]
+    [InlineData("""["acc: VPN"]""", "acc/VPN")]
+    [InlineData("""["Site: North"]""", "net/Site: North")]
+    [InlineData("""["Network: Site: North"]""", "net/Site: North")]
+    [InlineData("""[{"text":"VPN","tagCategoryId":"acc"}]""", "acc/VPN")]
+    public async Task Tags_can_be_given_as_text(string tags, string expected)
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync("create_ticket", $$"""{"title":"x","tags":{{tags}}}""");
+
+        Assert.False(error, text);
+        Assert.Equal(expected, Tags(host.Written()));
+    }
+
+    [Theory]
+    [InlineData("""["VPN"]""", "write it as 'Network: VPN' or 'Access: VPN'")]
+    [InlineData("""["Network: Badge"]""", "'Badge' is not a tag in category 'Network'")]
+    [InlineData("""["Printer: Toner"]""", "'Printer: Toner' isn't a tag in any category")]
+    public async Task A_tag_that_is_not_certain_is_refused(string tags, string expected)
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync("create_ticket", $$"""{"title":"x","tags":{{tags}}}""");
+
+        Assert.True(error, text);
+        Assert.Contains(expected, text, StringComparison.Ordinal);
+        Assert.DoesNotContain(host.Requests, r => r.Method != HttpMethod.Get);
+    }
+
+    [Fact]
+    public async Task Tags_are_added_and_removed_as_text()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync(
+            "update_ticket", $$"""{"ticket":"{{ToolHost.TicketId}}","addTags":["Network: VPN"],"removeTags":["Network: Wifi"]}""");
+
+        Assert.False(error, text);
+        Assert.Equal("net/VPN", Tags(host.Written()));
+        Assert.DoesNotContain("didn't have", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_bulk_change_takes_people_and_tags_as_text()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync(
+            "preview_bulk_update",
+            $$$"""{"tickets":["{{{ToolHost.TicketId}}}"],"set":{"assignee":"Jane Doe <jane@example.test>","addTags":["Badge"],"removeTags":["Wifi"]}}""");
+
+        Assert.False(error, text);
+        JsonElement to = JsonDocument.Parse(text).RootElement.GetProperty("to");
+        Assert.Equal("Jane Doe <jane@example.test>", to.GetProperty("assignee").GetString());
+        Assert.Equal("acc", to.GetProperty("addTags")[0].GetProperty("tagCategoryId").GetString());
+        Assert.Contains("Wifi", to.GetProperty("removeTags").GetRawText(), StringComparison.Ordinal);
+    }
+
+    // A tag the ticket has under that very text comes first, so a tag with a colon isn't read as a category and a tag.
+    [Fact]
+    public void Removing_a_tag_reads_its_text_as_written_first()
+    {
+        List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>(
+            """[{"id":"a","text":"Site","tags":[{"text":"North"}]},{"id":"b","text":"Other","tags":[{"text":"Site: North"}]}]""")!;
+        List<TicketTag> both = [new("a", "North"), new("b", "Site: North")];
+
+        (List<TicketTag> kept, string? warning) = TagEdits.Apply(both, [], [new TagRef { Text = "Site: North" }], categories);
+        (List<TicketTag> other, _) = TagEdits.Apply([new("a", "North")], [], [new TagRef { Text = "Site: North" }], categories);
+
+        Assert.Equal("North", Assert.Single(kept).Text);
+        Assert.Null(warning);
+        Assert.Empty(other);
+    }
+
+    private static string Tags(JsonElement ticket) =>
+        string.Join(' ', ticket.GetProperty("tags").EnumerateArray().Select(t => $"{t.GetProperty("tagCategoryId").GetString()}/{t.GetProperty("text").GetString()}"));
+
+    // ---- The tool list ----------------------------------------------------------------------------------------------
+
+    // Copilot Studio cuts a tool's schema short where a type is a list of types, so every type is a single one:
+    // https://learn.microsoft.com/microsoft-copilot-studio/mcp-troubleshooting
+    [Fact]
+    public async Task Listed_inputs_have_one_type_each_and_no_null_defaults()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        IList<McpClientTool> tools = await host.Client.ListToolsAsync(cancellationToken: Ct);
+
+        int checkedTypes = 0;
+        foreach (McpClientTool tool in tools)
+        {
+            Walk(tool.ProtocolTool.InputSchema, tool.Name);
+        }
+
+        Assert.True(checkedTypes > 100, $"only {checkedTypes} types were found");
+
+        void Walk(JsonElement schema, string path)
+        {
+            Assert.True(schema.TryGetProperty("type", out JsonElement type) && type.ValueKind == JsonValueKind.String, $"{path}: {schema.GetRawText()}");
+            checkedTypes++;
+            Assert.False(schema.TryGetProperty("default", out JsonElement value) && value.ValueKind == JsonValueKind.Null, $"{path} has a null default");
+            if (schema.TryGetProperty("items", out JsonElement items))
+            {
+                Walk(items, path + "[]");
+            }
+
+            if (schema.TryGetProperty("properties", out JsonElement properties))
+            {
+                foreach (JsonProperty property in properties.EnumerateObject())
+                {
+                    Walk(property.Value, $"{path}.{property.Name}");
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task The_list_offers_people_and_tags_as_text()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        IList<McpClientTool> tools = await host.Client.ListToolsAsync(cancellationToken: Ct);
+        JsonElement Input(string tool, string name) => tools.Single(t => t.Name == tool).ProtocolTool.InputSchema.GetProperty("properties").GetProperty(name);
+
+        foreach (string tool in new[] { "create_ticket", "update_ticket" })
+        {
+            Assert.Equal("string", Input(tool, "assignee").GetProperty("type").GetString());
+            Assert.NotEqual("", Input(tool, "assignee").GetProperty("description").GetString());
+            Assert.Equal("""{"type":"string"}""", Input(tool, "tags").GetProperty("items").GetRawText());
+
+            // The one person who can be someone outside the assignee list, which takes all three.
+            Assert.Equal(["id", "name", "email"], Input(tool, "requestor").GetProperty("properties").EnumerateObject().Select(p => p.Name));
+        }
+
+        JsonElement set = Input("preview_bulk_update", "set").GetProperty("properties");
+        Assert.Equal("string", set.GetProperty("addTags").GetProperty("items").GetProperty("type").GetString());
+        Assert.Equal("string", set.GetProperty("removeTags").GetProperty("items").GetProperty("type").GetString());
+
+        // Defaults that say something, and what is required, are kept.
+        Assert.True(Input("get_ticket_brief", "includePrivate").GetProperty("default").GetBoolean());
+        Assert.Equal("ticket", tools.Single(t => t.Name == "update_ticket").ProtocolTool.InputSchema.GetProperty("required")[0].GetString());
+    }
+
+    // Every agent reads the whole list before its first call, and Cowork again and again: growth should be a decision.
+    [Fact]
+    public async Task The_tool_list_stays_small()
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        IList<McpClientTool> tools = await host.Client.ListToolsAsync(cancellationToken: Ct);
+        int bytes = tools.Sum(t => Encoding.UTF8.GetByteCount(t.Name + t.Description + t.ProtocolTool.InputSchema.GetRawText()));
+
+        Assert.True(bytes < 24_000, $"the names, descriptions and inputs of the tools take {bytes} bytes");
+    }
+
+    // ---- Arguments of the wrong type --------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("list_tickets", """{"limit":"many"}""", "'limit' takes a whole number, not text")]
+    [InlineData("list_tickets", """{"limit":2.5}""", "'limit' takes a whole number, not a number with decimals or out of range")]
+    [InlineData("list_tickets", """{"isResolved":"no"}""", "'isResolved' takes true or false, not text")]
+    [InlineData("list_tickets", """{"search":["a","b"]}""", "'search' takes text, not a list")]
+    [InlineData("create_ticket", """{"title":"x","tags":"Badge"}""", "'tags' takes a list, not text")]
+    [InlineData("create_ticket", """{"title":"x","tags":[7]}""", "'tags[0]' takes a tag's text, not a number")]
+    [InlineData("create_ticket", """{"title":"x","assignee":["jane@example.test"]}""", "'assignee' takes an email or name, not a list")]
+    [InlineData("create_ticket", """{"title":"x","requestor":{"email":5}}""", "'requestor.email' takes text, not a number")]
+    [InlineData("preview_bulk_update", """{"tickets":["1"],"set":{"addTags":["Badge",true]}}""", "'set.addTags[1]' takes a tag's text, not true or false")]
+    [InlineData("preview_bulk_update", """{"tickets":["1"],"comment":{"isPrivate":true}}""", "'comment.text' is missing")]
+    public async Task An_argument_of_the_wrong_type_is_named_with_what_it_takes(string tool, string arguments, string expected)
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync(tool, arguments);
+
+        Assert.True(error, text);
+        Assert.Contains(expected, text, StringComparison.Ordinal);
+        Assert.Empty(host.Requests);
+        LogCollector.Entry line = Assert.Single(host.Log.Entries, e => e.Category == ExpectedToolErrors.LogCategory);
+        Assert.Equal((LogLevel.Information, $"Tool {tool} refused the call: an argument has the wrong type."), (line.Level, line.Message));
+        Assert.DoesNotContain(host.Log.Entries, e => e.Level >= LogLevel.Warning);
+    }
+
+    // What the binding accepts is left alone, whatever the schema says: these worked before arguments were checked.
+    [Theory]
+    [InlineData("""{"limit":"5"}""")]
+    [InlineData("""{"limit":null,"search":null}""")]
+    [InlineData("""{"noSuchArgument":5}""")]
+    public async Task An_argument_that_binds_is_not_refused(string arguments)
+    {
+        await using ToolHost host = await ToolHost.StartAsync();
+
+        (bool error, string text) = await host.CallAsync("list_tickets", arguments);
+
+        Assert.False(error, text);
+    }
+
+    // A fault that only looks like a bad argument must still be logged as one.
+    [Fact]
+    public async Task A_json_error_that_no_argument_explains_stays_an_error()
+    {
+        var tool = JsonDocument.Parse("""{"type":"object","properties":{"limit":{"type":["integer","null"]}}}""").RootElement;
+        var fine = new Dictionary<string, JsonElement> { ["limit"] = JsonDocument.Parse("5").RootElement };
+        var wrong = new Dictionary<string, JsonElement> { ["limit"] = JsonDocument.Parse("\"x\"").RootElement };
+
+        await Assert.ThrowsAsync<JsonException>(async () => await WrongArguments.GuardAsync(() => throw new JsonException("a fault"), "t", tool, fine));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await WrongArguments.GuardAsync(() => throw new InvalidOperationException("a fault"), "t", tool, wrong));
+        await Assert.ThrowsAsync<McpException>(async () => await WrongArguments.GuardAsync(() => throw new JsonException("binding"), "t", tool, wrong));
+    }
+}

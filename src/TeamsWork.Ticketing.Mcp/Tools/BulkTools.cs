@@ -712,7 +712,7 @@ public sealed partial class BulkTools
 
         string? assigneeText = ToolValidation.OptionalText(set?.Assignee, "set.assignee", 320);
         TicketUser? assignee = assigneeText is null ? null
-            : await lookup.PersonAsync(assigneeText.Contains('@', StringComparison.Ordinal) ? new UserRef(Email: assigneeText) : new UserRef(Name: assigneeText), "set.assignee", assigneeOnly: true);
+            : await lookup.PersonAsync(UserRef.Parse(assigneeText), "set.assignee", assigneeOnly: true);
         ToolValidation.MaxCount(set?.AddTags, "set.addTags", 20);
         ToolValidation.MaxCount(set?.RemoveTags, "set.removeTags", 20);
         List<TicketTag> addTags = await lookup.TagsAsync(set?.AddTags, "set.addTags") ?? [];
