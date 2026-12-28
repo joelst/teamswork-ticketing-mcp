@@ -104,6 +104,7 @@ infra/scripts/                   Entra app registration + Key Vault secret helpe
 scripts/                         Install scripts for local MCP clients (install.ps1, install.sh), Cowork package builder
 plugin/                          Skills and the Copilot Cowork plugin manifest (see docs/cowork.md)
 pipelines/azure-pipelines.yml    Azure DevOps: build, test, audit, deploy
+.github/workflows/deploy.yml     GitHub Actions: the same deployment, as a template (see docs/deploy-github.md)
 docs/                            Setup guides: Entra, Copilot Studio, Foundry, stdio, security
 ```
 
@@ -287,6 +288,8 @@ dotnet run --project src/TeamsWork.Ticketing.Mcp -- --local    # run from source
 ```
 
 ## Deploy
+
+With Azure DevOps, as below, or with GitHub Actions: see [docs/deploy-github.md](docs/deploy-github.md).
 
 1. Run `infra/scripts/New-EntraAppRegistrations.ps1` once (see docs/setup-entra.md).
 2. Create the Azure DevOps service connection, variable group `taas-mcp-prod`, and environment `taas-mcp-prod`
