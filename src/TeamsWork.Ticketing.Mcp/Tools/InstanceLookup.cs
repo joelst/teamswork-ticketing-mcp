@@ -61,10 +61,11 @@ internal sealed partial class InstanceLookup
             return [];
         }
 
-        IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken);
+        // Deleted categories too, though none of their tags can be added: a text that was a tag of one isn't another's.
+        IReadOnlyList<TagCategory> categories = await _cache.GetTagCategoriesAsync(_client, refresh: false, _cancellationToken, includeDeleted: true);
         if (tags.Any(t => IsUnlistedText(t, categories)))
         {
-            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken);
+            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken, includeDeleted: true);
         }
 
         try
@@ -74,7 +75,7 @@ internal sealed partial class InstanceLookup
         catch (McpException ex) when (IsMiss(ex))
         {
             // A tag added since the cache was filled isn't in it yet: read the tags once more before giving up.
-            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken);
+            categories = await _cache.GetTagCategoriesAsync(_client, refresh: true, _cancellationToken, includeDeleted: true);
             return tags.Select((t, i) => MatchTag(t, i, categories, paramName)).ToList();
         }
     }
@@ -177,7 +178,7 @@ internal sealed partial class InstanceLookup
         {
             // Nothing to check an assignee against; an empty list doesn't mean anyone goes. A miss, so a copy cached before
             // the list was filled in is read again.
-            throw Miss(
+            throw Uncheckable(
                 $"'{paramName}' can't be checked: the instance's assignee list is empty or unreadable, so this server can't assign tickets. " +
                 "Assign it in the Ticketing app.");
         }
@@ -263,7 +264,7 @@ internal sealed partial class InstanceLookup
     }
 
     /// <summary>
-    /// Finds the one assignee that matches every field supplied. A name that matches no one exactly may match the start
+    /// Finds the one assignee that matches every field supplied. A name that is no one's whole name may match the start
     /// of a word in a name, so "Jane" finds "Jane Doe" if she is the only one, but "ane" finds no one.
     /// </summary>
     internal static TicketUser MatchPerson(UserRef person, string paramName, Instance instance)
@@ -284,7 +285,7 @@ internal sealed partial class InstanceLookup
             (name is null || (partialName ? StartsAWord(p.Name!, name) : Same(p.Name, name)));
 
         List<Persona> found = people.Where(p => Matches(p, partialName: false)).ToList();
-        if (found.Count == 0 && name is not null)
+        if (found.Count == 0 && name is not null && !people.Any(p => Same(p.Name, name)))
         {
             found = people.Where(p => Matches(p, partialName: true)).ToList();
         }
@@ -444,33 +445,37 @@ internal sealed partial class InstanceLookup
     internal static TicketTag MatchTag(TagRef tag, int index, IReadOnlyList<TagCategory> categories, string paramName = "tags")
     {
         string text = ToolValidation.RequireText(tag.Text, $"{paramName}[{index}].text", 256);
+        List<TagCategory> active = categories.Where(c => c.Deleted != true).ToList();
         if (Blank(tag.TagCategoryId) is null)
         {
-            // Deleted categories are left out here as well as by the cache, so no caller can make a tag look ambiguous with one.
-            var owners = categories
-                .Where(c => c.Id is not null && c.Deleted != true && (c.Tags ?? []).Any(t => t.Deleted != true && Same(t.Text, text)))
+            var owners = active
+                .Where(c => c.Id is not null && (c.Tags ?? []).Any(t => t.Deleted != true && Same(t.Text, text)))
                 .ToList();
+            TagRef? qualified = Qualified(text, active);
             return owners.Count switch
             {
                 1 => MatchTag(tag with { TagCategoryId = owners[0].Id }, index, categories, paramName),
-                0 when Qualified(text, categories.Where(c => c.Deleted != true)) is TagRef qualified => MatchTag(qualified, index, categories, paramName),
+                // A text that was a tag itself is read as that when it is removed, so here it isn't taken for another category's.
+                0 when TagEdits.IsListed(text, categories) => throw Miss(
+                    $"'{paramName}[{index}].text' '{text}' was deleted from the help desk's tags, so it can't be added." +
+                    (qualified is null ? "" : $" If you mean the tag '{qualified.Text}', write it as {TagEdits.AsObject(qualified.Text, qualified.TagCategoryId!)}.")),
+                0 when qualified is not null => MatchTag(qualified, index, categories, paramName),
                 0 => throw Miss($"'{paramName}[{index}].text' '{text}' isn't a tag in any category. list_tag_categories lists them."),
                 _ => throw new McpException(
                     $"'{paramName}[{index}].text' '{text}' is a tag in more than one category ({string.Join(", ", owners.Select(c => c.Text ?? c.Id))}); " +
-                    $"write it with the category you mean, as in '{TagEdits.WithCategory(owners[0], text, categories)}'."),
+                    $"write it with the category you mean, as in {TagEdits.WithCategory(owners[0], text, categories)}."),
             };
         }
 
         string category = ToolValidation.RequireText(tag.TagCategoryId, $"{paramName}[{index}].tagCategoryId", 256);
 
-        IEnumerable<TagCategory> active = categories.Where(c => c.Deleted != true);
         TagCategory? match = active.FirstOrDefault(c => string.Equals(c.Id, category, StringComparison.Ordinal))
                              ?? active.FirstOrDefault(c => Same(c.Text, category));
         if (match?.Id is null)
         {
             throw Miss(
                 $"'{paramName}[{index}].tagCategoryId' '{category}' is not a tag category ID or name. Categories: " +
-                (categories.Count == 0 ? "(none defined)" : string.Join(", ", categories.Select(c => c.Text).Where(t => t is not null))) + ".");
+                (active.Count == 0 ? "(none defined)" : string.Join(", ", active.Select(c => c.Text).Where(t => t is not null))) + ".");
         }
 
         List<string> tagTexts = (match.Tags ?? []).Where(t => t.Deleted != true && t.Text is not null).Select(t => t.Text!).ToList();
@@ -830,6 +835,18 @@ internal sealed partial class InstanceLookup
     }
 
     internal static bool IsMismatch(McpException ex) => ex.Data.Contains(MismatchKey);
+
+    private const string UncheckableKey = "TeamsWork.InstanceLookup.Uncheckable";
+
+    /// <summary>A miss because there is no assignee list to look in, so nothing is known about the person either way.</summary>
+    private static McpException Uncheckable(string message)
+    {
+        McpException ex = Miss(message);
+        ex.Data[UncheckableKey] = true;
+        return ex;
+    }
+
+    internal static bool IsUncheckable(McpException ex) => ex.Data.Contains(UncheckableKey);
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 

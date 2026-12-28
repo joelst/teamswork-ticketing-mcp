@@ -228,6 +228,44 @@ public sealed class AgentInputTests
         Assert.Equal((expected, count), (preview.GetProperty("filterAssignee").GetString(), preview.GetProperty("count").GetInt32()));
     }
 
+    // Without an assignee list a name can't be checked against the address given with it, so the two aren't taken for one
+    // person. An address alone still picks by address.
+    [Theory]
+    [InlineData("Jane Doe <sam@example.test>", true, "can't be checked")]
+    [InlineData("Sam Example <sam@example.test>", true, "Give the email alone")]
+    [InlineData("sam@example.test", false, "sam@example.test")]
+    [InlineData("<sam@example.test>", false, "sam@example.test")]
+    [InlineData("sam@example.test <sam@example.test>", false, "sam@example.test")]
+    public async Task Without_an_assignee_list_a_name_and_address_pick_no_tickets(string who, bool refused, string expected)
+    {
+        await using ToolHost host = await ToolHost.StartAsync(r =>
+            r.RequestUri!.AbsolutePath.EndsWith("/instance", StringComparison.Ordinal) ? ToolHost.Ok("""{"item":{"id":"i"}}""") : SamsTicket(r));
+
+        (bool queueError, string queue) = await host.CallAsync("get_queue", $$"""{"who":"{{who}}"}""");
+        (bool bulkError, string bulk) = await host.CallAsync("preview_bulk_update", $$$"""{"filter":{"assignee":"{{{who}}}"},"set":{"priority":"Urgent"}}""");
+
+        Assert.Equal((refused, refused), (queueError, bulkError));
+        Assert.Contains(expected, bulk, StringComparison.Ordinal);
+        Assert.Equal(refused, queue.Contains("'who'", StringComparison.Ordinal) && bulk.Contains("'filter.assignee'", StringComparison.Ordinal));
+    }
+
+    // One listed name can be the start of another. The whole name is the one it is, so the address of the longer one isn't its.
+    [Theory]
+    [InlineData("Jane Doe", "smith@example.test", "smith@example.test is Jane Doe Smith in the assignee list, not 'Jane Doe'")]
+    [InlineData("Jane Doe Smith", "smith@example.test", null)]
+    [InlineData("Jane", "smith@example.test", null)]
+    [InlineData("Jane Doe", "jane@example.test", null)]
+    public void A_whole_name_is_not_read_as_the_start_of_another(string name, string email, string? refusal)
+    {
+        Instance instance = JsonSerializer.Deserialize<Instance>(
+            """{"assignees":{"peoples":[{"id":"1","name":"Jane Doe","email":"jane@example.test"},{"id":"2","name":"Jane Doe Smith","email":"smith@example.test"}]}}""")!;
+
+        McpException? ex = Record.Exception(() => InstanceLookup.MatchPerson(new UserRef(Name: name, Email: email), "assignee", instance)) as McpException;
+
+        Assert.Equal(refusal is null, ex is null);
+        Assert.Contains(refusal ?? "", ex?.Message ?? "", StringComparison.Ordinal);
+    }
+
     private static HttpResponseMessage? SamsTicket(HttpRequestMessage request) =>
         request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal)
             ? ToolHost.Ok($$$"""{"items":[{"id":"{{{ToolHost.TicketId}}}","ticketNo":2213,"title":"Printer","status":"Open","priority":"Low","_ts":1700000000,"assignee":{"id":"{{{ToolHost.SamId}}}","name":"Sam Example","email":"sam@example.test"}}],"itemCount":1}""")
@@ -329,6 +367,26 @@ public sealed class AgentInputTests
         Assert.DoesNotContain(host.Requests, r => r.Method != HttpMethod.Get);
     }
 
+    // Adding and removing read a text the same way: one that was a tag, or was in a category, since deleted isn't taken for
+    // another category's tag.
+    [Theory]
+    [InlineData("""{"id":"as","text":"Assets","tags":[{"text":"Hardware: Laptop","deleted":true}]}""")]
+    [InlineData("""{"id":"as","text":"Assets","deleted":true,"tags":[{"text":"Hardware: Laptop"}]}""")]
+    public async Task A_deleted_tag_is_not_read_as_another_when_added(string assets)
+    {
+        await using ToolHost host = await ToolHost.StartAsync(r => r.RequestUri!.AbsolutePath.EndsWith("/tags", StringComparison.Ordinal)
+            ? ToolHost.Ok($$"""{"items":[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{{assets}}]}""")
+            : null);
+
+        (bool error, string text) = await host.CallAsync("create_ticket", """{"title":"x","tags":["Hardware: Laptop"]}""");
+        (bool otherError, string other) = await host.CallAsync("create_ticket", """{"title":"x","tags":[{"text":"Laptop","tagCategoryId":"Hardware"}]}""");
+
+        Assert.True(error, text);
+        Assert.Contains("was deleted", text, StringComparison.Ordinal);
+        Assert.False(otherError, other);
+        Assert.Equal("hw/Laptop", Tags(host.Written()));
+    }
+
     [Fact]
     public async Task Tags_are_added_and_removed_as_text()
     {
@@ -401,6 +459,38 @@ public sealed class AgentInputTests
         Assert.Contains("didn't have 'Hardware: Laptop'", JsonDocument.Parse(text).RootElement.GetProperty("warning").GetString(), StringComparison.Ordinal);
     }
 
+    // No category lists the text any more, but a ticket can still have it. Read by the ticket, one bulk change would take that
+    // tag off one ticket and Hardware's off another.
+    [Fact]
+    public async Task A_removal_that_could_be_two_tags_blocks_the_ticket_where_it_could()
+    {
+        const string Old = "66666666-6666-6666-6666-000000000001";
+        const string Moved = "66666666-6666-6666-6666-000000000002";
+        static string Ticket(string id, int number, string tag) =>
+            $$$"""{"item":{"id":"{{{id}}}","ticketNo":{{{number}}},"title":"T","status":"Open","_ts":1700000000,"tags":[{{{tag}}}]}}""";
+        await using ToolHost host = await ToolHost.StartAsync(r => r.RequestUri!.AbsolutePath switch
+        {
+            string p when p.EndsWith("/tags", StringComparison.Ordinal) => ToolHost.Ok(
+                """{"items":[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"as","text":"Assets","tags":[{"text":"Desk"}]}]}"""),
+            string p when p.EndsWith(Old, StringComparison.Ordinal) => ToolHost.Ok(Ticket(Old, 1, """{"text":"Hardware: Laptop","tagCategoryId":"as"}""")),
+            string p when p.EndsWith(Moved, StringComparison.Ordinal) => ToolHost.Ok(Ticket(Moved, 2, "\"Laptop\"")),
+            _ => null,
+        });
+
+        (bool bulkError, string bulk) = await host.CallAsync(
+            "preview_bulk_update", $$$"""{"tickets":["{{{Old}}}","{{{Moved}}}"],"set":{"removeTags":["Hardware: Laptop"]}}""");
+        (bool error, string text) = await host.CallAsync(
+            "update_ticket", $$"""{"ticket":"{{Old}}","removeTags":[{"text":"Hardware: Laptop","tagCategoryId":"as"}]}""");
+
+        Assert.False(bulkError, bulk);
+        JsonElement[] rows = JsonDocument.Parse(bulk).RootElement.GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal([1, 2], rows.Select(r => r.GetProperty("ticketNo").GetInt32()).Order());
+        Assert.Equal([1], rows.Where(r => r.TryGetProperty("blocked", out _)).Select(r => r.GetProperty("ticketNo").GetInt32()));
+        Assert.Contains("tagCategoryId", bulk, StringComparison.Ordinal);   // what to write instead, which works:
+        Assert.False(error, text);
+        Assert.Equal("", Tags(host.Written()));
+    }
+
     [Fact]
     public void Removing_a_tag_reads_its_text_as_written_first()
     {
@@ -409,12 +499,15 @@ public sealed class AgentInputTests
         List<TicketTag> both = [new("a", "North"), new("b", "Site: North")];
 
         (List<TicketTag> kept, string? warning) = TagEdits.Apply(both, [], [new TagRef { Text = "Site: North" }], categories);
-        (List<TicketTag> unlisted, _) = TagEdits.Apply(both, [], [new TagRef { Text = "Site: North" }], [categories[0]]);
+        McpException unlisted = Assert.Throws<McpException>(() => TagEdits.Apply(both, [], [new TagRef { Text = "Site: North" }], [categories[0]]));
+        (List<TicketTag> plain, _) = TagEdits.Apply([new("b", "Printer: Toner")], [], [new TagRef { Text = "Printer: Toner" }], [categories[0]]);
         (List<TicketTag> other, _) = TagEdits.Apply([new("a", "North")], [], [new TagRef { Text = "Site: North" }], [categories[0]]);
 
         Assert.Equal("North", Assert.Single(kept).Text);
         Assert.Null(warning);
-        Assert.Equal("North", Assert.Single(unlisted).Text);   // the ticket still has it, though no category lists it now
+        Assert.Contains("whole list in 'tags'", unlisted.Message, StringComparison.Ordinal);   // its category is gone too, so it can't be named
+        Assert.Contains("could be two tags", unlisted.Message, StringComparison.Ordinal);   // the ticket still has it, though no category lists it now
+        Assert.Empty(plain);                                   // starts with no category, so it can only be that tag
         Assert.Empty(other);                                   // no tag has that text, so it is a category and a tag
     }
 
@@ -422,20 +515,48 @@ public sealed class AgentInputTests
     [Theory]
     [InlineData("Laptop", "'Hardware: Laptop'")]
     [InlineData("Laptop, Hardware: Laptop", "'hw: Laptop'")]
+    [InlineData("Laptop, Hardware: Laptop, hw: Laptop", """{"text":"Laptop","tagCategoryId":"hw"}""")]
     public void A_tag_in_two_categories_is_refused_with_a_way_to_write_it(string listed, string expected)
     {
-        string literal = listed.Contains(':', StringComparison.Ordinal) ? """,{"id":"as","text":"Assets","tags":[{"text":"Hardware: Laptop","deleted":true}]}""" : "";
+        string literals = string.Join(',', listed.Split(", ").Skip(1).Select(t => $$"""{"text":"{{t}}","deleted":true}"""));
         List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>(
-            $$"""[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"lo","text":"Loans","tags":[{"text":"Laptop"}]}{{literal}}]""")!;
+            $$"""[{"id":"hw","text":"Hardware","tags":[{"text":"Laptop"}]},{"id":"lo","text":"Loans","tags":[{"text":"Laptop"}]},{"id":"as","text":"Assets","tags":[{{literals}}]}]""")!;
         List<TicketTag> current = [new("hw", "Laptop"), new("lo", "Laptop")];
 
         McpException remove = Assert.Throws<McpException>(() => TagEdits.Apply(current, [], [new TagRef { Text = "Laptop" }], categories));
         McpException add = Assert.Throws<McpException>(() => InstanceLookup.MatchTag(new TagRef { Text = "Laptop" }, 0, categories));
-        (List<TicketTag> left, _) = TagEdits.Apply(current, [], [new TagRef { Text = expected.Trim('\'') }], categories);
+        TagRef suggested = expected.StartsWith('{') ? JsonSerializer.Deserialize<TagRef>(expected)! : new TagRef { Text = expected.Trim('\'') };
+        (List<TicketTag> left, _) = TagEdits.Apply(current, [], [suggested], categories);
 
         Assert.Contains($"as in {expected}", remove.Message, StringComparison.Ordinal);
         Assert.Contains($"as in {expected}", add.Message, StringComparison.Ordinal);
         Assert.Equal("lo", Assert.Single(left).TagCategoryId);
+        Assert.Equal("hw", InstanceLookup.MatchTag(suggested, 0, categories).TagCategoryId);
+    }
+
+    // The category's name can be read as another's too: two of the same name, or one whose name goes on where the tag begins.
+    [Theory]
+    [InlineData("Hardware", "Laptop", "Hardware", "'second: Laptop'")]
+    [InlineData("Hardware: Old", "Old: Laptop", "Hardware", "'second: Old: Laptop'")]
+    public void A_suggested_text_is_read_as_the_category_it_was_made_for(string first, string tag, string second, string expected)
+    {
+        List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>(
+            $$"""[{"id":"first","text":"{{first}}","tags":[]},{"id":"second","text":"{{second}}","tags":[{"text":"{{tag}}"}]}]""")!;
+
+        Assert.Equal(expected, TagEdits.WithCategory(categories[1], tag, categories));
+    }
+
+    // A category the help desk no longer has can't be named at all, so no such text is offered.
+    [Fact]
+    public void A_removal_is_not_told_to_name_a_category_that_is_gone()
+    {
+        List<TagCategory> categories = JsonSerializer.Deserialize<List<TagCategory>>("""[{"id":"lo","text":"Loans","tags":[{"text":"Laptop"}]}]""")!;
+
+        McpException one = Assert.Throws<McpException>(() => TagEdits.Apply([new("gone", "Laptop"), new("lo", "Laptop")], [], [new TagRef { Text = "Laptop" }], categories));
+        McpException none = Assert.Throws<McpException>(() => TagEdits.Apply([new("gone", "Laptop"), new("gone2", "Laptop")], [], [new TagRef { Text = "Laptop" }], categories));
+
+        Assert.Contains("'Loans: Laptop'", one.Message, StringComparison.Ordinal);
+        Assert.Contains("whole list in 'tags'", none.Message, StringComparison.Ordinal);
     }
 
     private static string Tags(JsonElement ticket) =>

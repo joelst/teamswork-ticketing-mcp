@@ -3,8 +3,10 @@ using System.Diagnostics.Metrics;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Options;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
+using TeamsWork.Ticketing.Mcp.Configuration;
 using TeamsWork.Ticketing.Mcp.Observability;
 using TeamsWork.Ticketing.Mcp.Ticketing;
 using TeamsWork.Ticketing.Mcp.Ticketing.Models;
@@ -103,6 +105,22 @@ public sealed class AgentOutputTests
         Assert.Contains("no ticket number 404", errors[0].GetProperty("error").GetString(), StringComparison.Ordinal);
         Assert.Contains("must be a ticket number", errors[2].GetProperty("error").GetString(), StringComparison.Ordinal);
         Assert.False(result.TryGetProperty("notReached", out _));
+    }
+
+    [Fact]
+    public async Task An_entry_that_is_no_reference_does_not_cost_the_others()
+    {
+        await using ToolHost host = await ToolHost.StartAsync(Desk);
+
+        (bool error, string text) = await host.CallAsync("get_ticket_brief", $$"""{"tickets":["","  ","{{new string('9', 5000)}}","1"],"activities":0}""");
+
+        Assert.False(error, text);
+        JsonElement result = JsonDocument.Parse(text).RootElement;
+        Assert.Equal(1, Assert.Single(result.GetProperty("items").EnumerateArray()).GetProperty("ticketNo").GetInt32());
+        JsonElement[] errors = result.GetProperty("errors").EnumerateArray().ToArray();
+        Assert.Equal(3, errors.Length);
+        Assert.All(errors, e => Assert.Contains("'tickets'", e.GetProperty("error").GetString(), StringComparison.Ordinal));
+        Assert.True(text.Length < 1000, text);   // what was too long isn't sent back
     }
 
     [Fact]
@@ -289,15 +307,174 @@ public sealed class AgentOutputTests
         Assert.Equal(oneIsMissing, ex.Message.Contains("no ticket number 10", StringComparison.Ordinal));
     }
 
+    // A read already under way when time runs out would keep the call past what a client waits, and lose what was read.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_read_that_hangs_does_not_cost_the_tickets_already_read(bool lookup)
+    {
+        var clock = new Clock { RunsTimers = true };
+        (LookupTools tools, _) = Hanging(clock, hangs: lookup ? "/tickets" : Id(3), after: TimeSpan.FromSeconds(26), others: lookup ? 0 : 2);
+
+        // A number is looked up before any ticket is read, so then none is.
+        Task<string> call = tools.GetTicketBrief(tickets: lookup ? ["7", Id(1)] : [Id(1), Id(2), Id(3)], activities: 0, cancellationToken: TestContext.Current.CancellationToken);
+
+        if (lookup)
+        {
+            McpException ex = await Assert.ThrowsAsync<McpException>(() => call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            Assert.StartsWith("The Ticketing API is answering too slowly", ex.Message, StringComparison.Ordinal);
+            return;
+        }
+
+        JsonElement result = JsonDocument.Parse(await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).RootElement;
+        Assert.Equal([1, 2], result.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("ticketNo").GetInt32()));
+        Assert.Equal([Id(3)], result.GetProperty("notReached").EnumerateArray().Select(i => i.GetString()));
+        Assert.StartsWith("Time ran out", result.GetProperty("hint").GetString(), StringComparison.Ordinal);
+        Assert.False(result.TryGetProperty("errors", out _));
+    }
+
+    // One that is only slow is waited for a little longer than new ones are started.
+    [Fact]
+    public async Task A_read_under_way_gets_a_few_seconds_more()
+    {
+        var clock = new Clock { RunsTimers = true };
+        (LookupTools tools, HangingHandler handler) = Hanging(clock, hangs: Id(2), after: TimeSpan.FromSeconds(22), others: 1);
+
+        Task<string> call = tools.GetTicketBrief(tickets: [Id(1), Id(2)], activities: 0, cancellationToken: TestContext.Current.CancellationToken);
+        await handler.Hung.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        handler.Release.SetResult();
+
+        JsonElement result = JsonDocument.Parse(await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).RootElement;
+        Assert.Equal([1, 2], result.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("ticketNo").GetInt32()));
+        Assert.False(result.TryGetProperty("notReached", out _));
+    }
+
+    // The caller's own cancellation ends the call, and a single ticket is waited for as long as in a call of its own.
+    [Fact]
+    public async Task Only_the_time_for_several_tickets_is_limited_and_a_caller_can_still_cancel()
+    {
+        using var caller = new CancellationTokenSource();
+        (LookupTools cancelled, HangingHandler first) = Hanging(new Clock { RunsTimers = true }, hangs: Id(2), after: TimeSpan.Zero, others: 1);
+        Task<string> several = cancelled.GetTicketBrief(tickets: [Id(1), Id(2)], activities: 0, cancellationToken: caller.Token);
+        await first.Hung.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        await caller.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => several.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+
+        (LookupTools alone, HangingHandler second) = Hanging(new Clock { RunsTimers = true }, hangs: Id(2), after: TimeSpan.FromSeconds(26), others: 0);
+        Task<string> one = alone.GetTicketBrief(tickets: [Id(2)], activities: 0, cancellationToken: TestContext.Current.CancellationToken);
+        await second.Hung.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        second.Release.SetResult();
+        Assert.Equal(1, JsonDocument.Parse(await one.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).RootElement.GetProperty("items").GetArrayLength());
+    }
+
+    private static (LookupTools Tools, HangingHandler Handler) Hanging(Clock clock, string hangs, TimeSpan after, int others)
+    {
+        var handler = new HangingHandler(clock, hangs, after, others);
+        var time = new FixedTimeProvider(new DateTimeOffset(2026, 1, 15, 12, 0, 0, TimeSpan.Zero));
+        TicketingOptions options = TestFactory.Options();
+        IOptions<TicketingOptions> wrapped = Options.Create(options);
+        var cache = new InstanceCache(wrapped, new TimeZoneOffsetResolver(wrapped, time), time);
+        return (new LookupTools(TestFactory.Client(handler, options, time), cache, wrapped, clock), handler);
+    }
+
+    /// <summary>
+    /// Answers every ticket but the one that hangs. That one, once <paramref name="others"/> have been answered, moves the
+    /// clock on and then waits to be released or cancelled.
+    /// </summary>
+    private sealed class HangingHandler(Clock clock, string hangs, TimeSpan after, int others) : HttpMessageHandler
+    {
+        private readonly SemaphoreSlim _answered = new(0);
+
+        public TaskCompletionSource Hung { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith(hangs, StringComparison.Ordinal))
+            {
+                for (int i = 0; i < others; i++)
+                {
+                    await _answered.WaitAsync(cancellationToken);
+                }
+
+                await Task.Delay(200, cancellationToken);   // for what was answered to be read
+                clock.Advance(after);
+                Hung.TrySetResult();
+                await Release.Task.WaitAsync(cancellationToken);
+            }
+
+            int number = NumberIn(request);
+            _answered.Release();
+            return ToolHost.Ok($$$"""{"item":{"id":"{{{Id(number)}}}","ticketNo":{{{number}}}}}""");
+        }
+    }
+
     private sealed class Clock : TimeProvider
     {
+        private readonly List<ManualTimer> _timers = [];
         private long _ticks;
+
+        /// <summary>Whether timers made from this clock go off as it is moved; otherwise they follow the real time.</summary>
+        public bool RunsTimers { get; init; }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (!RunsTimers)
+            {
+                return base.CreateTimer(callback, state, dueTime, period);
+            }
+
+            var timer = new ManualTimer(() => callback(state), dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : GetTimestamp() + dueTime.Ticks);
+            lock (_timers)
+            {
+                _timers.Add(timer);
+            }
+
+            return timer;
+        }
+
+        private sealed class ManualTimer(Action callback, long due) : ITimer
+        {
+            private int _done;
+
+            public void Run(long now)
+            {
+                if (now >= due && Interlocked.Exchange(ref _done, 1) == 0)
+                {
+                    callback();
+                }
+            }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+
+            public void Dispose() => Interlocked.Exchange(ref _done, 1);
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
 
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
 
         public override long GetTimestamp() => Interlocked.Read(ref _ticks);
 
-        public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
+        public void Advance(TimeSpan by)
+        {
+            long now = Interlocked.Add(ref _ticks, by.Ticks);
+            ManualTimer[] timers;
+            lock (_timers)
+            {
+                timers = [.. _timers];
+            }
+
+            foreach (ManualTimer timer in timers)
+            {
+                timer.Run(now);
+            }
+        }
     }
 
     // ---- Results without what no tool takes -------------------------------------------------------------------------

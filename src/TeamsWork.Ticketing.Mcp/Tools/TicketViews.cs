@@ -115,6 +115,9 @@ internal static partial class TicketViews
     /// <summary>Where to cut a text at most <paramref name="max"/> characters long without splitting a surrogate pair (an emoji, say).</summary>
     private static int Cut(string text, int max) => max > 0 && char.IsHighSurrogate(text[max - 1]) ? max - 1 : max;
 
+    /// <summary>What a caller gave, to name it in a result without sending back one that is far too long.</summary>
+    internal static string Shorten(string text, int max) => text.Length <= max ? text : text[..Cut(text, max)] + "...";
+
     /// <summary>
     /// A ticket's SLA state in one word, worst first (rtBreached, frtBreached, rtEscalated, frtEscalated), ok only when all
     /// four flags are there and false, and null when that isn't known: a missing flag could be a breach.

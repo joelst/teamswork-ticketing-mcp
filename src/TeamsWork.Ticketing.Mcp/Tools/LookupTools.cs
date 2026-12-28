@@ -75,7 +75,9 @@ public sealed class LookupTools
 
             int shown = activities is null ? (tickets is { Count: > 1 } ? 3 : 5) : activities < 0 ? throw new McpException("'activities' must be 0 or more.") : Math.Min(activities.Value, 50);
             int chars = maxChars is null ? BriefTextChars : Math.Clamp(maxChars.Value, 100, TicketViews.FullTextChars);
-            var reader = new BriefReader(this, timezoneOffset, cancellationToken)
+            using var timeUp = new CancellationTokenSource(tickets is { Count: > 1 } ? BriefsDeadline : Timeout.InfiniteTimeSpan, _time);
+            using var reading = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeUp.Token);
+            var reader = new BriefReader(this, timezoneOffset, reading.Token)
             {
                 Shown = shown,
                 Chars = chars,
@@ -86,10 +88,10 @@ public sealed class LookupTools
             };
             if (tickets is { Count: > 0 })
             {
-                return await BriefsAsync(tickets, reader, timezoneOffset, cancellationToken);
+                return await BriefsAsync(tickets, reader, timezoneOffset, reading.Token, cancellationToken);
             }
 
-            Guid id = await new TicketRefs(_client, _cache, _options).ResolveAsync(ticket, timezoneOffset, cancellationToken);
+            Guid id = await new TicketRefs(_client, _cache, _options).ResolveAsync(ticket, timezoneOffset, reading.Token);
             Brief brief = await reader.ReadAsync(id);
             if (string.Join(" ", new[] { brief.Hint, brief.Older ? OlderHint : null, brief.QuoteHint }.OfType<string>()) is { Length: > 0 } hint)
             {
@@ -106,6 +108,10 @@ public sealed class LookupTools
     // Tickets read at once, three requests each.
     private const int BriefConcurrency = 2;
 
+    // No ticket is started after BulkTools.TimeBudget, and reads still under way then get this long in all: clients give a
+    // call about 30 seconds, and would lose the tickets already read with it.
+    private static readonly TimeSpan BriefsDeadline = BulkTools.TimeBudget + TimeSpan.FromSeconds(5);
+
     private const string OlderHint = "Older activity: raise 'activities' (up to 50) or call list_ticket_activities.";
 
     /// <summary>
@@ -113,10 +119,11 @@ public sealed class LookupTools
     /// rest, and when the request quota or the time a client gives a call runs out, the tickets not read yet are listed for
     /// another call. When none can be read, the call fails like that of a single ticket.
     /// </summary>
-    private async Task<JsonObject> BriefsAsync(IReadOnlyList<string> tickets, BriefReader reader, int? timezoneOffset, CancellationToken cancellationToken)
+    /// <param name="reading">Cancelled when the time is up, and with <paramref name="cancellationToken"/>, which is the caller's own.</param>
+    private async Task<JsonObject> BriefsAsync(IReadOnlyList<string> tickets, BriefReader reader, int? timezoneOffset, CancellationToken reading, CancellationToken cancellationToken)
     {
         ToolValidation.MaxCount(tickets, "tickets", MaxBriefs);
-        List<string> given = tickets.Select(t => ToolValidation.RequireText(t, "tickets", 64)).ToList();
+        List<string> given = tickets.Select(t => t?.Trim() ?? "").ToList();   // each is checked where it is looked up
         var read = new Brief?[given.Count];
         var failed = new Exception?[given.Count];
         long started = _time.GetTimestamp();
@@ -132,7 +139,7 @@ public sealed class LookupTools
         {
             int part = rows / Math.Max(1, given.Skip(i).Count(NeedsLookup));
             var budget = new TicketRefs.LookupBudget(part);
-            await TryAsync(i, async () => ids[i] = await new TicketRefs(_client, _cache, _options, budget).ResolveAsync(given[i], timezoneOffset, cancellationToken, "tickets"));
+            await TryAsync(i, async () => ids[i] = await new TicketRefs(_client, _cache, _options, budget).ResolveAsync(given[i], timezoneOffset, reading, "tickets"));
             rows -= part - budget.Left;
         }
 
@@ -183,11 +190,11 @@ public sealed class LookupTools
         {
             if (failed[i] is { } error && !IsQuota(error))
             {
-                refused.Add(new JsonObject { ["ticket"] = given[i], ["error"] = error.Message });
+                refused.Add(new JsonObject { ["ticket"] = TicketViews.Shorten(given[i], 64), ["error"] = error.Message });
             }
             else if (read[i] is null && !(ids[i] is Guid id && Array.IndexOf(ids, id) < i))
             {
-                notReached.Add(given[i]);
+                notReached.Add(TicketViews.Shorten(given[i], 64));
             }
         }
 
@@ -229,6 +236,10 @@ public sealed class LookupTools
             catch (Exception ex) when (ex is McpException or TicketingApiException && !cancellationToken.IsCancellationRequested)
             {
                 failed[i] = ex;
+            }
+            catch (OperationCanceledException) when (reading.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                // Out of time: neither read nor failed, so it is listed as not reached.
             }
         }
     }

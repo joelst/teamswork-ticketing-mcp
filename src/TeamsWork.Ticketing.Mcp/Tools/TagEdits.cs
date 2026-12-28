@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ModelContextProtocol;
 using TeamsWork.Ticketing.Mcp.Ticketing.Models;
 
@@ -85,12 +86,24 @@ internal static class TagEdits
     {
         var removals = remove.Select((given, i) =>
         {
-            // "Category: Tag" names both, unless that very text is a tag. The help desk's tags say so, not only the ticket's:
-            // read by the ticket alone, one bulk change could take different tags off different tickets.
-            TagRef r = string.IsNullOrWhiteSpace(given.TagCategoryId) && given.Text is string whole &&
-                       !IsListed(whole, categories) && !current.Any(t => Same(t.Text, whole))
-                ? InstanceLookup.Qualified(whole.Trim(), categories) ?? given
-                : given;
+            // "Category: Tag" names both, unless that very text is a tag. The help desk's tags say so, never the ticket's: read
+            // by the ticket, one bulk change could take different tags off different tickets. So a ticket that still has the
+            // very text, though it is no tag now, is refused.
+            TagRef r = given;
+            if (string.IsNullOrWhiteSpace(given.TagCategoryId) && given.Text is string whole && !IsListed(whole, categories) &&
+                InstanceLookup.Qualified(whole.Trim(), categories) is TagRef qualified)
+            {
+                if (current.Find(t => Same(t.Text, whole)) is TicketTag literal)
+                {
+                    throw new McpException(
+                        $"removeTags[{i}] '{whole.Trim()}' could be two tags: the ticket has one with that text, which the help desk no longer lists, and it " +
+                        $"also reads as a category and its tag. For the category's tag, write {AsObject(qualified.Text, qualified.TagCategoryId!)}; for the other, " +
+                        (categories.Any(c => c.Id == literal.TagCategoryId) ? $"{AsObject(literal.Text, literal.TagCategoryId)}." : "pass the whole list in 'tags' without it."));
+                }
+
+                r = qualified;
+            }
+
             string text = ToolValidation.RequireText(r.Text, $"removeTags[{i}].text", 256);
             string? category = string.IsNullOrWhiteSpace(r.TagCategoryId) ? null : CategoryId(r.TagCategoryId.Trim(), $"removeTags[{i}].tagCategoryId", categories);
             return (Text: text, Category: category);
@@ -106,9 +119,10 @@ internal static class TagEdits
                 .Select(t => t.TagCategoryId).Distinct(StringComparer.Ordinal).ToList();
             if (owners.Count > 1)
             {
+                List<TagCategory> known = categories.Where(c => c.Id is not null && owners.Contains(c.Id)).ToList();
                 throw new McpException(
-                    $"The ticket has '{text}' in more than one category ({string.Join(", ", owners.Select(id => categories.FirstOrDefault(c => c.Id == id)?.Text ?? id))}); " +
-                    $"write it with the category you mean, as in '{(categories.FirstOrDefault(c => c.Id == owners[0]) is { } category ? WithCategory(category, text, categories) : $"{owners[0]}: {text}")}'.");
+                    $"The ticket has '{text}' in more than one category ({string.Join(", ", owners.Select(id => known.Find(c => c.Id == id)?.Text ?? id))}); " +
+                    (known.Count > 0 ? $"write it with the category you mean, as in {WithCategory(known[0], text, categories)}." : "pass the whole list in 'tags' instead."));
             }
         }
 
@@ -145,9 +159,20 @@ internal static class TagEdits
     internal static bool IsListed(string text, IReadOnlyList<TagCategory> categories) =>
         categories.Any(c => (c.Tags ?? []).Any(t => Same(t.Text, text)));
 
-    /// <summary>A tag with its category as text that is read as that: by the category's ID where its name would make the text of another tag.</summary>
-    internal static string WithCategory(TagCategory category, string text, IReadOnlyList<TagCategory> categories) =>
-        category.Text is string name && !IsListed($"{name}: {text}", categories) ? $"{name}: {text}" : $"{category.Id}: {text}";
+    /// <summary>
+    /// How to write a tag with its category so that it is read as that, for an error to suggest: 'Name: Tag', or with the
+    /// category's ID where the name would make another tag or category of it, or else as an object.
+    /// </summary>
+    internal static string WithCategory(TagCategory category, string text, IReadOnlyList<TagCategory> categories)
+    {
+        string? clear = new[] { category.Text, category.Id }.OfType<string>().Select(name => $"{name}: {text}").FirstOrDefault(whole =>
+            !IsListed(whole, categories) &&
+            InstanceLookup.Qualified(whole, categories) is TagRef read && read.TagCategoryId == category.Id && Same(read.Text, text));
+        return clear is not null ? $"'{clear}'" : AsObject(text, category.Id!);
+    }
+
+    internal static string AsObject(string text, string categoryId) =>
+        ToolJson.Serialize(new JsonObject { ["text"] = text, ["tagCategoryId"] = categoryId });
 
     private static string CategoryId(string given, string paramName, IReadOnlyList<TagCategory> categories) =>
         FindCategory(given, categories)?.Id

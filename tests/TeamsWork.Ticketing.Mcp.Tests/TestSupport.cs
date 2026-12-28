@@ -92,7 +92,7 @@ internal static class TestFactory
         return o;
     }
 
-    public static TicketingClient Client(FakeHttpHandler handler, TicketingOptions? options = null, TimeProvider? time = null)
+    public static TicketingClient Client(HttpMessageHandler handler, TicketingOptions? options = null, TimeProvider? time = null)
     {
         options ??= Options();
         IOptions<TicketingOptions> opts = Microsoft.Extensions.Options.Options.Create(options);
