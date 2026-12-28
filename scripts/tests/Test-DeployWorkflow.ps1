@@ -1,7 +1,7 @@
 # Tests .github/workflows/deploy.yml against the files it depends on, without running it: every setting of the Bicep
 # templates is passed or left out on purpose, every value it reads is one core.bicep returns, and docs/deploy-github.md
-# lists the variables it uses. A deployment sets every value, so a template setting missing here would silently go back to
-# its default. Exits 1 on any failure.
+# lists the variables it uses, none of which may come from outside the environment. A deployment sets every value, so a
+# template setting missing here would silently go back to its default. Exits 1 on any failure.
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $PSScriptRoot '../..'
 $workflow = Get-Content (Join-Path $root '.github/workflows/deploy.yml') -Raw
@@ -40,6 +40,15 @@ $used = Find $workflow 'vars\.(\w+)'
 $listed = Find $guide '(?m)^\| `([A-Z_]+)` \|'
 Check 'the guide lists every variable the workflow uses' ($used | Where-Object { $_ -cnotin $listed })
 Check 'the workflow uses every variable the guide lists' ($listed | Where-Object { $_ -cnotin $used })
+
+# GitHub fills in a setting that the environment lacks from the repository or the organization, unless the first job refuses it.
+$check, $deploy = $workflow -split '(?m)^  deploy:\r?$'
+if (-not $deploy) { throw 'Found no deploy job; has the workflow''s layout changed?' }
+$read = @(Find $deploy '\b((?:vars|secrets)\.\w+)')
+$refused = @([regex]::Matches($check, "\$\{\{ ((?:vars|secrets)\.(\w+)) && '(\w+)' \}\}") |
+    Where-Object { $_.Groups[2].Value -ceq $_.Groups[3].Value } | ForEach-Object { $_.Groups[1].Value })
+if (-not $read) { throw 'Found no settings in the deploy job; has the workflow''s layout changed?' }
+Check 'every setting of the deploy job is refused outside the environment' ($read | Where-Object { $_ -cnotin $refused })
 
 # A variable or an input pasted into a script would be run as part of it. A script is its run: line and the lines under it.
 $inside = -1

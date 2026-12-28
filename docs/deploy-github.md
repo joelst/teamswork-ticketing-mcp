@@ -76,8 +76,11 @@ repositories.
 
 4. **Create the GitHub environment** `taas-mcp` in the private repository (Settings, Environments). Under deployment
    branches allow only `main`. If your plan has required reviewers for private repositories, add them, turn on *Prevent
-   self-review*, and turn off the bypass for administrators: then nobody deploys alone. Add the [settings](#settings) as variables of this environment, not of the repository, where more people can
-   change them. For a first deployment, add the Ticketing API key as the environment secret `TICKETING_API_KEY`.
+   self-review*, and turn off the bypass for administrators: then nobody deploys alone.
+
+   Add the [settings](#settings) as variables of this environment, not of the repository or the organization, where more
+   people can change them. For a first deployment, add the Ticketing API key as the environment secret
+   `TICKETING_API_KEY`.
 
 5. **Turn it on, last.** Add the repository variable (not an environment one) `TAAS_DEPLOY_ENABLED` with the value `true`.
    GitHub creates an environment that a run names and that doesn't exist, without any rules, so the environment has to
@@ -105,7 +108,9 @@ repositories.
 
 ## Settings
 
-Variables on the environment `taas-mcp`:
+Variables on the environment `taas-mcp`. For one that the environment lacks, GitHub uses the repository's or the
+organization's variable of the same name, so a run stops at the start if there is one. It can't notice one that is added
+while it runs or waits for an approval. A variable set on the environment always wins, so set the ones with a default too.
 
 | Variable | What it is | In `Deploy-TestInstance.ps1` |
 | --- | --- | --- |
@@ -135,9 +140,9 @@ One variable on the repository:
 
 ## Deploy, update and go back
 
-**Run workflow** deploys the latest release. To deploy something else, type a version: a release tag, a commit, or
-`main`. It has to be on the main branch of this repository. An earlier release goes back to it. The workflow needs a
-version after v0.2.0: until there is a newer release, type `main`.
+**Run workflow** deploys the newest release, pre-releases included. To deploy something else, type a version: a release
+tag, a commit, or `main`. It has to be on the main branch of this repository. An earlier release goes back to it. The
+workflow needs a version after v0.2.0: until there is a newer release, type `main`.
 
 You run this repository's code with your Azure sign-in. To deploy only what you have looked at, give the commit you
 reviewed instead of leaving the version empty.
@@ -156,8 +161,13 @@ its app: `az ad app delete --id '<AZURE_CLIENT_ID>'`.
 
 - **Nothing runs, and both jobs are skipped:** `TAAS_DEPLOY_ENABLED` isn't `true`, or it is on the environment instead of the
   repository.
+- **Refuse settings outside the environment:** delete the named variables or secret from the repository or the organization,
+  and set them on the environment. If the organization needs its own, limit which repositories it is shared with.
 - **`dotnet restore` reports a vulnerable package:** that version can't be deployed any more. Take a newer one.
 - **Sign in to Azure:** the federated credential's subject must be exactly the one in the log.
 - **Deploy the app, on the first run:** if the message is about the secret, `TICKETING_API_KEY` wasn't set. If it is about access
   to the registry or the vault, the new roles may need a few minutes: run it again.
 - **Wait for the new revision:** the new version didn't start. The previous one, if there is one, keeps answering.
+
+To run it again, start a new run or choose *Re-run all jobs*. After *Deploy* has failed, *Re-run failed jobs* stops at once,
+because it would skip the checks of the first job.
