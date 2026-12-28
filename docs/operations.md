@@ -100,6 +100,7 @@ Interpret common signals as follows:
 - **API request retried** with a 429: the vendor counts requests per API key, while each server only counts its own.
   Every local (stdio) install and any other integration using the same key draws on the same 100 a minute, so a 429 can
   arrive while this server is well under it. `Retry-After` in the line is how long the vendor asked to wait.
+  Up to 10 seconds, the server waits and tries again; for longer it gives up at once, and tells the agent to retry later.
 - **API request held back** and **call held back**: a request limit is working. Usually it is the caller's share, 50
   requests a minute by default; it can also be the limit for the whole server, or too many requests at once. A
   `get_ticket_brief` usually takes three or more, so an agent reading many tickets in a row gets there. Have it read

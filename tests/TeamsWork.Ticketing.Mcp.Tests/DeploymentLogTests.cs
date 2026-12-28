@@ -573,6 +573,35 @@ public sealed class DeploymentLogTests
         }
     }
 
+    // Asking again before the time the API named would only be refused again, and counts against the same limit.
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests, 60, false, "429 (client_error)")]
+    [InlineData(HttpStatusCode.TooManyRequests, 60, true, "429 (client_error)")]
+    [InlineData(HttpStatusCode.TooManyRequests, 11, false, "429 (client_error)")]
+    [InlineData(HttpStatusCode.ServiceUnavailable, 60, false, "503 (server_error)")]
+    public async Task A_longer_wait_than_a_call_can_take_ends_it_at_once(HttpStatusCode status, int seconds, bool asDate, string logged)
+    {
+        DateTimeOffset now = new(2026, 1, 15, 12, 0, 0, TimeSpan.Zero);
+        int calls = 0;
+        TicketingApiException? failure = null;
+        LogCollector log = await LogOfAsync(
+            new Api(_ =>
+            {
+                calls++;
+                HttpResponseMessage r = FakeHttpHandler.Json(status, "{}");
+                r.Headers.RetryAfter = asDate ? new RetryConditionHeaderValue(now.AddSeconds(seconds)) : new RetryConditionHeaderValue(TimeSpan.FromSeconds(seconds));
+                return r;
+            }),
+            async client => failure = await Assert.ThrowsAsync<TicketingApiException>(() => client.ListTagCategoriesAsync(Ct)),
+            new FixedTimeProvider(now));
+
+        Assert.Equal(1, calls);
+        Assert.Equal((status, status == HttpStatusCode.TooManyRequests), (failure!.StatusCode, failure.IsRateLimited));
+        Assert.Equal(
+            $"Ticketing API GET /tags failed with {logged} (attempt 1, Retry-After {seconds} s); not retrying.",
+            Assert.Single(log.Entries, e => e.Level == LogLevel.Warning).Message);
+    }
+
     [Fact]
     public void The_collector_leaves_out_what_another_server_in_the_process_may_have_logged()
     {

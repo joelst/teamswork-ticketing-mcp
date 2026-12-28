@@ -21,7 +21,7 @@ public sealed class TicketingClient
 {
     private const int MaxAttempts = 3;
 
-    /// <summary>The longest a Retry-After is honoured for between attempts.</summary>
+    /// <summary>The longest wait between attempts. An API that asks for more isn't asked again: the call fails, and says to retry later.</summary>
     private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(10);
 
     internal static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -471,7 +471,7 @@ public sealed class TicketingClient
                 TimeSpan elapsed = _timeProvider.GetElapsedTime(started);
                 _logger.LogDebug("Ticketing API {Method} /{Path} -> {Status} in {ElapsedMs} ms", method, path, (int)response.StatusCode, (long)elapsed.TotalMilliseconds);
 
-                if (IsRetryable(response.StatusCode, idempotent) && attempt < MaxAttempts)
+                if (IsRetryable(response.StatusCode, idempotent) && attempt < MaxAttempts && !(RetryAfter(response) > MaxRetryDelay))
                 {
                     ServiceMetrics.RecordUpstreamFailure(
                         MetricOperation(path),
@@ -779,7 +779,7 @@ public sealed class TicketingClient
     {
         if (retryAfter is TimeSpan wait)
         {
-            return wait > MaxRetryDelay ? MaxRetryDelay : wait;
+            return wait;   // at most MaxRetryDelay: a request asked to wait longer isn't retried
         }
 
         double baseMs = 400 * Math.Pow(2, attempt - 1);
