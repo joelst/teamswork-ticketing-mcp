@@ -3,17 +3,19 @@
 #
 # It is a template: it holds no organization's values, and does nothing until the repository variable TAAS_DEPLOY_ENABLED
 # is 'true'. Everything that differs between deployments is a variable, so a private repository can use this file as it
-# is. Use a private one: a public repository's logs are public, and they name the endpoint and the Azure resources.
+# is. It refuses to run in a public one, whose logs anyone can read.
 #
-# Who may deploy is decided by the GitHub environment taas-mcp, not by this file: anyone who can push a branch can run
-# their own edited copy of it, and Azure trusts only the environment's name. Allow the environment only the main branch.
+# Who may deploy, and what: anyone with write access to the repository can start a run, and the environment taas-mcp can ask
+# for an approval. The environment must allow only the main branch, and main must be protected, because an edited copy of
+# this file could do anything with the Azure sign-in. For the same reason the code's repository is written below rather than
+# read from a variable, and only versions on its main branch are deployed.
 name: deploy
 
 on:
   workflow_dispatch:
     inputs:
-      ref:
-        description: Release tag, branch or commit to deploy. Empty deploys the latest release.
+      version:
+        description: Release tag or commit to deploy, or main. Empty deploys the latest release.
         type: string
         default: ""
 
@@ -31,8 +33,8 @@ defaults:
 env:
   DOTNET_NOLOGO: "true"
   DOTNET_CLI_TELEMETRY_OPTOUT: "true"
-  # Where the server's code comes from: a public repository, or the one this runs in.
-  SOURCE_REPOSITORY: ${{ vars.TAAS_SOURCE_REPOSITORY || 'joelst/teamswork-ticketing-mcp' }}
+  # Where the server's code comes from. Change it only if you keep your own copy of the code.
+  SOURCE_REPOSITORY: joelst/teamswork-ticketing-mcp
 
 jobs:
   # Can't sign in to Azure: the tests and the packages they pull in run here, before anything is deployed.
@@ -46,27 +48,48 @@ jobs:
       contents: read
     outputs:
       # The deploy job builds this commit, so a tag or branch that moves meanwhile changes nothing.
-      commit: ${{ steps.source.outputs.commit }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
-      - name: Find the latest release
-        id: release
-        if: inputs.ref == ''
+      - name: Refuse a public repository
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$PRIVATE" != true ]; then
+            echo "::error::Run this from a private repository: a public one's logs show the endpoint and every setting."
+            exit 1
+          fi
+
+      # On main, so that nobody can deploy the commits of an unmerged pull request, which this repository's API also finds.
+      - name: Choose the version
+        id: version
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          tag=$(gh api "repos/$SOURCE_REPOSITORY/releases/latest" --jq .tag_name) || {
-            echo "::error::Couldn't find a published release in $SOURCE_REPOSITORY. Run this again and give a ref."
+          if [ -z "$VERSION" ]; then
+            VERSION=$(gh api "repos/$SOURCE_REPOSITORY/releases/latest" --jq .tag_name) || {
+              echo "::error::Couldn't find a published release in $SOURCE_REPOSITORY. Run this again and give a version."
+              exit 1
+            }
+          fi
+          if ! [[ "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]] ||
+             ! commit=$(gh api "repos/$SOURCE_REPOSITORY/commits/$VERSION" --jq .sha); then
+            echo "::error::$SOURCE_REPOSITORY has no such version. Give a release tag, a commit, or main."
             exit 1
-          }
-          echo "Latest release: $tag"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+          place=$(gh api "repos/$SOURCE_REPOSITORY/compare/main...$commit" --jq .status)
+          if [ "$place" != behind ] && [ "$place" != identical ]; then
+            echo "::error::$VERSION isn't on the main branch of $SOURCE_REPOSITORY, so it can't be deployed."
+            exit 1
+          fi
+          echo "Version $VERSION, commit $commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        id: source
         with:
           repository: ${{ env.SOURCE_REPOSITORY }}
-          ref: ${{ inputs.ref || format('refs/tags/{0}', steps.release.outputs.tag) }}
+          ref: ${{ steps.version.outputs.commit }}
           persist-credentials: false
 
       # A version from before these settings existed would stop halfway, after the core resources had been updated.
@@ -75,8 +98,20 @@ jobs:
           set -euo pipefail
           if [ ! -f infra/scripts/Test-ExternalEmailDomains.ps1 ] ||
              ! grep -q '^param applicationInsightsConnectionString ' infra/app.bicep; then
-            echo "::error::This version is older than the deploy workflow. Choose a release after v0.2.0, or main."
+            echo "::error::This version is older than the deploy workflow. Give a release after v0.2.0, or main, as the version."
             exit 1
+          fi
+
+      # The code is fetched for each run, but this file is the caller's own copy, and a setting added since is missing in it.
+      - name: Compare this workflow with the version's own
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/deploy.yml?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/deploy.yml"
+          if ! diff -q --strip-trailing-cr "$RUNNER_TEMP/deploy.yml" .github/workflows/deploy.yml > /dev/null; then
+            echo "::warning::This repository's deploy.yml isn't the one of the version being deployed. If that one is newer, copy it here: a setting it added is left at its default."
           fi
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -113,7 +148,6 @@ jobs:
       AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
       TAAS_NAME_PREFIX: ${{ vars.TAAS_NAME_PREFIX }}
       TAAS_ENVIRONMENT: ${{ vars.TAAS_ENVIRONMENT }}
-      TAAS_ENTRA_TENANT_ID: ${{ vars.TAAS_ENTRA_TENANT_ID || vars.AZURE_TENANT_ID }}
       TAAS_ENTRA_CLIENT_ID: ${{ vars.TAAS_ENTRA_CLIENT_ID }}
       TAAS_EXTERNAL_EMAIL_DOMAINS: ${{ vars.TAAS_EXTERNAL_EMAIL_DOMAINS }}
       TAAS_TICKETING_REGION: ${{ vars.TAAS_TICKETING_REGION || 'US' }}
@@ -148,7 +182,7 @@ jobs:
             *) echo "::error::TAAS_TICKETING_REGION must be US, EU or AUS."; bad=1 ;;
           esac
           exit "$bad"
-      - name: Check the outside email domains
+      - name: Check TAAS_EXTERNAL_EMAIL_DOMAINS
         shell: pwsh
         run: ./infra/scripts/Test-ExternalEmailDomains.ps1 -Value $env:TAAS_EXTERNAL_EMAIL_DOMAINS
 
@@ -230,7 +264,7 @@ jobs:
           add registryLoginServer "$server"
           add apiKeySecretUri "$key_uri"
           add applicationInsightsConnectionString "$insights"
-          add entraTenantId "$TAAS_ENTRA_TENANT_ID"
+          add entraTenantId "$AZURE_TENANT_ID"
           add entraClientId "$TAAS_ENTRA_CLIENT_ID"
           add publicBaseUrl "$TAAS_PUBLIC_BASE_URL"
           add ticketingBaseUrl "$ticketing_url"
@@ -278,7 +312,7 @@ jobs:
           for i in $(seq 1 30); do
             code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$base/healthz" || true)
             if [ "$code" = 200 ]; then echo "/healthz answers 200"; break; fi
-            if [ "$i" = 30 ]; then echo "::error::/healthz answered $code, not 200."; exit 1; fi
+            if [ "$i" = 30 ]; then echo "::error::/healthz answered $code, not 200. See the container app's logs in the Azure portal."; exit 1; fi
             sleep 5
           done
 
