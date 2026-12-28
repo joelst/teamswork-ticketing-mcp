@@ -131,7 +131,7 @@ curl -fsSL https://raw.githubusercontent.com/joelst/teamswork-ticketing-mcp/main
 ```
 
 If your Ticketing instance is hosted in the EU or Australia, add `-Region EU` / `--region EU` (or `AUS`); US is
-the default. Restart your client and look for `teamswork-ticketing` with 20 tools. Run the same command again to upgrade.
+the default. Restart your client and look for `teamswork-ticketing`. Run the same command again to upgrade.
 [docs/stdio.md](docs/stdio.md) covers the script's options, uninstalling, Visual Studio, and the manual setup for
 each client.
 
@@ -241,7 +241,7 @@ If the API key or account is missing, it exits with a message naming the missing
 claude mcp add --transport stdio --scope user teamswork-ticketing -- "<full path>\publish\TeamsWork.Ticketing.Mcp.exe" --stdio
 ```
 
-Restart Claude Code and run `/mcp`. It should list `teamswork-ticketing` with 20 tools. Try
+Restart Claude Code and run `/mcp`. It should list `teamswork-ticketing` with 19 tools. Try
 "list my five most recent open tickets".
 
 **VS Code / GitHub Copilot Chat** (`.vscode/mcp.json`, or your user `mcp.json` for every workspace):

@@ -51,8 +51,17 @@ public sealed class TicketingApiException : Exception
     /// </summary>
     public bool MayHaveBeenCarriedOut { get => _mayHaveBeenCarriedOut || OutcomeUnknown; init => _mayHaveBeenCarriedOut = value; }
 
-    /// <summary>True when this server held the request back to keep within the API's rate limit: it was never sent.</summary>
-    public bool Throttled { get; init; }
+    private readonly bool _throttled;
+
+    /// <summary>
+    /// True when this server held the request back, to keep within a rate limit or because it was busy: it was never
+    /// sent. True as well when that happened to a retry; <see cref="MayHaveBeenCarriedOut"/> then says whether an earlier
+    /// attempt may have been carried out.
+    /// </summary>
+    public bool Throttled { get => _throttled || InnerException is TicketingApiException { Throttled: true }; init => _throttled = value; }
+
+    /// <summary>True when an argument of the call was at fault, so nothing was sent.</summary>
+    public bool InvalidArgument { get; init; }
 
     /// <summary>
     /// Refused for rate, here or by the API (429): worth retrying after a wait, and nothing was changed. Never so when

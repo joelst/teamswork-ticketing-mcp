@@ -136,6 +136,19 @@ static void UseBuiltInDefaultsInsteadOfFiles(IConfigurationBuilder configuration
     });
 }
 
+// Data protection registers a startup step that loads the key ring, creating it on disk when there is none, whichever
+// provider is in use. In a container that logs two warnings at every start (keys not encrypted, keys lost with the
+// container) about keys nothing here reads. Called last, because adding authentication registers the step again.
+static void RemoveDataProtectionStartup(IServiceCollection services)
+{
+    foreach (ServiceDescriptor step in services
+                 .Where(d => d.ServiceType == typeof(IHostedService) && d.ImplementationType?.Assembly == typeof(EphemeralDataProtectionProvider).Assembly)
+                 .ToList())
+    {
+        services.Remove(step);
+    }
+}
+
 static async Task RunHttpAsync(string[] args)
 {
     WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = ModeFlags.SettingsArguments(args), ContentRootPath = AppContext.BaseDirectory });
@@ -159,8 +172,8 @@ static async Task RunHttpAsync(string[] args)
     AddTicketingServices(builder.Services, builder.Configuration, requireServiceAccount: authMode == AuthMode.Local,
         requireExternalEmailDomains: authMode == AuthMode.Entra);
     builder.Services.AddHealthChecks();
-    // This service is stateless and stores no authentication cookies. Avoid creating an ephemeral key ring on disk
-    // inside the container, and the repeated warning that the keys won't survive a restart.
+    // This service is stateless and stores no authentication cookies, so it needs no key ring: anything that did ask for
+    // protection gets keys held in memory. RemoveDataProtectionStartup below stops the ring being created at startup.
     builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
 
     // Kestrel's default body limit is about 30 MB; a tool call needs a few kilobytes. Read once every configuration
@@ -197,6 +210,7 @@ static async Task RunHttpAsync(string[] args)
         mcp.AddAuthorizationFilters();
     }
 
+    RemoveDataProtectionStartup(builder.Services);
     WebApplication app = builder.Build();
     app.Use(async (context, next) =>
     {
@@ -453,8 +467,12 @@ static void AddTools(IMcpServerBuilder mcp) =>
         .WithTools<InstanceTools>()
         .WithInstanceStates()
         // A ticket number sent as a JSON number (2213, not "2213") is taken as the string it stands for, and a call
-        // missing a required argument is told which, rather than failing to bind with a generic error.
-        .WithRequestFilters(filters => filters.AddCallToolFilter(TicketArguments.Filter).AddCallToolFilter(RequiredArguments.Filter));
+        // missing a required argument is told which, rather than failing to bind with a generic error. A failure written
+        // for the agent is answered as one, not logged as an unhandled exception.
+        .WithRequestFilters(filters => filters
+            .AddCallToolFilter(ExpectedToolErrors.Filter)
+            .AddCallToolFilter(TicketArguments.Filter)
+            .AddCallToolFilter(RequiredArguments.Filter));
 
 static void ConfigureServerOptions(ModelContextProtocol.Server.McpServerOptions options)
 {

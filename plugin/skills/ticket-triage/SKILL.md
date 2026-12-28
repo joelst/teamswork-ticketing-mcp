@@ -8,7 +8,7 @@ description: |
 license: MIT
 metadata:
   author: TeamsWork Ticketing MCP
-  version: "2.0.0"
+  version: "2.0.1"
 ---
 
 # Ticket triage
@@ -29,13 +29,16 @@ From the TeamsWork Ticketing connector: `list_tickets`, `get_queue`, `get_ticket
    - Otherwise, list recent unresolved tickets with `list_tickets`: `isResolved: false`, `orderBy: createdDateTime`,
      and a `createdAfter` date (default to the last 2 days, as YYYY-MM-DD). Its rows are already summaries.
    - For the unassigned backlog ("sort out the unassigned tickets"), call `get_queue` with `who: unassigned`
-     instead; `include: ["waitingOn", "idleDays", "sla", "counts"]` adds the backlog's size (`include` replaces the
-     default extras, so list them too to keep them and the urgency order). `count_tickets` with `groupBy: assignee`
-     also shows how many are "(unassigned)".
+     and `include: ["sla", "counts"]` instead, which adds the backlog's size. Leave out `waitingOn` and `idleDays`,
+     even if the result suggests them: they cost a request per ticket and say little about one nobody has yet.
+     `count_tickets` with `groupBy: assignee` also shows how many are "(unassigned)".
    - If `continuationToken` comes back, there are more; say how many you looked at and offer to continue.
 
 2. **Read each ticket.** Call `get_ticket_brief` for its details, recent activity and attachments in one call.
-   Don't propose anything from the title alone.
+   Don't propose anything from the title alone. Work through at most five tickets, then show those proposals before
+   reading more: this call and the duplicate check below use up to four Ticketing API requests each, and a hosted
+   server normally allows each user 50 a minute. If a call says your share of the quota is used up, wait a minute rather than trying
+   the remaining tickets one by one.
 
 3. **Check for duplicates.** Call `find_similar_tickets` with the ticket's title. A match with a high score about
    the same problem is a likely duplicate: say so, and propose commenting on the older ticket rather than working

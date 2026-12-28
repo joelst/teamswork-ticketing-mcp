@@ -188,7 +188,9 @@ public sealed partial class BulkTools
                     "confirmation already added it.");
             if (!string.Equals(batch.Owner, Owner(actor), StringComparison.Ordinal))
             {
-                throw new McpException("That confirmToken was issued to someone else. Preview the change yourself with preview_bulk_update.");
+                throw ExpectedToolErrors.Refusal(
+                    "a confirmToken issued to someone else",
+                    "That confirmToken was issued to someone else. Preview the change yourself with preview_bulk_update.");
             }
 
             if (batch.IsDone)

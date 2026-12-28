@@ -114,14 +114,15 @@ internal sealed partial class TicketRefs
     /// </summary>
     private async Task CheckPrefixAsync(string prefix, int number, string given, int? timezoneOffset, CancellationToken cancellationToken)
     {
-        string? code;
+        string? code = null;
+        TicketingApiException? unread = null;
         try
         {
             code = (await _cache.GetInstanceAsync(_client, timezoneOffset, refresh: false, cancellationToken)).Code?.Trim();
         }
-        catch (TicketingApiException)
+        catch (TicketingApiException ex)
         {
-            code = null;
+            unread = ex;   // kept, so the log says the API failed rather than that the call was refused
         }
 
         string bare = number.ToString(CultureInfo.InvariantCulture);
@@ -129,7 +130,7 @@ internal sealed partial class TicketRefs
         {
             throw new McpException(
                 $"'{given}' has a prefix this server can't check against the help desk, so it could be another system's reference. " +
-                $"If it is this help desk's ticket, pass the number alone ({bare}).");
+                $"If it is this help desk's ticket, pass the number alone ({bare}).", unread);
         }
 
         if (!string.Equals(prefix, code, StringComparison.OrdinalIgnoreCase))

@@ -661,6 +661,6 @@
         throw ("Installed, but registering with $($failedClients -join ', ') failed (see above). Fix the problem, then run " +
             "the installer again with -Clients $($failedClients -join ',').")
     }
-    Write-Host "Done. Restart your MCP client and look for '$ServerName' (20 tools, 21 with file uploads on)."
+    Write-Host "Done. Restart your MCP client and look for '$ServerName'."
     Write-Host 'Run the installer again to upgrade; client configurations do not need to change.'
 } @args
