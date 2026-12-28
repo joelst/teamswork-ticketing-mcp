@@ -29,7 +29,7 @@ the resource providers in step 3), permission to register apps in Entra, and a G
 repositories.
 
 1. **Make a private repository** and put [`deploy.yml`](../.github/workflows/deploy.yml) in its `.github/workflows` folder.
-   That one file is enough: each run fetches the server's code from this repository. The workflow refuses to run in a
+   Keep its name. That one file is enough: each run fetches the server's code from this repository. The workflow refuses to run in a
    public repository, because its logs show your endpoint and settings to everyone.
 
    Protect `main` with a ruleset that requires a reviewed pull request, and give write access only to people who may
@@ -39,29 +39,34 @@ repositories.
 2. **Register the server's app**, if you haven't yet: `infra/scripts/New-EntraAppRegistrations.ps1` in a clone of this
    repository ([Entra setup](setup-entra.md)). Note its application ID.
 
-3. **Create the resource group and the identity that deploys.** In PowerShell, signed in with `az login`:
+3. **Create the resource group and the identity that deploys.** In PowerShell 7.4 or later, signed in with `az login`:
 
    ```powershell
-   az account set --subscription '<subscription>'
-   $group = '<resource group>'
-   az group create --name $group --location '<region>' --output none     # skip this line if the group exists
-   foreach ($p in 'App', 'ContainerRegistry', 'Insights', 'KeyVault', 'ManagedIdentity', 'OperationalInsights') {
-       az provider register --namespace "Microsoft.$p" --wait
-   }
+   & {
+       $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true   # stop at the first error
+       $group = '<resource group>'
+       az account set --subscription '<subscription>'
+       az group create --name $group --location '<region>' --output none     # leave this line out if the group exists
+       foreach ($p in 'App', 'ContainerRegistry', 'Insights', 'KeyVault', 'ManagedIdentity', 'OperationalInsights') {
+           az provider register --namespace "Microsoft.$p" --wait
+       }
 
-   # The Azure CLI reuses an app of the same name, whoever owns it, so make sure there is none.
-   $name = 'taas-mcp-deploy'
-   if (az ad app list --display-name $name --query '[].appId' --output tsv) { throw "There is already an app named $name." }
-   $appId = az ad app create --display-name $name --query appId --output tsv
-   $principal = az ad sp create --id $appId --query id --output tsv
-   $scope = az group show --name $group --query id --output tsv
-   foreach ($role in 'Contributor', 'Role Based Access Control Administrator') {
-       az role assignment create --assignee-object-id $principal --assignee-principal-type ServicePrincipal `
-           --role $role --scope $scope --output none
-   }
+       # The Azure CLI reuses an app of the same name, whoever owns it, so make sure there is none.
+       $name = 'taas-mcp-deploy'
+       if (az ad app list --display-name $name --query "[?displayName=='$name'].appId" --output tsv) {
+           throw "There is already an app named $name. If an earlier try of yours made it, delete it and run this again."
+       }
+       $appId = az ad app create --display-name $name --query appId --output tsv
+       $principal = az ad sp create --id $appId --query id --output tsv
+       $scope = az group show --name $group --query id --output tsv
+       foreach ($role in 'Contributor', 'Role Based Access Control Administrator') {
+           az role assignment create --assignee-object-id $principal --assignee-principal-type ServicePrincipal `
+               --role $role --scope $scope --output none
+       }
 
-   "AZURE_CLIENT_ID = $appId"
-   az account show --query '{AZURE_TENANT_ID:tenantId, AZURE_SUBSCRIPTION_ID:id}' --output json
+       "AZURE_CLIENT_ID = $appId"
+       az account show --query '{AZURE_TENANT_ID:tenantId, AZURE_SUBSCRIPTION_ID:id}' --output json
+   }
    ```
 
    The second role is there because the core template lets the app pull its image and read the API key. You can
@@ -70,8 +75,8 @@ repositories.
    server a group of its own.
 
 4. **Create the GitHub environment** `taas-mcp` in the private repository (Settings, Environments). Under deployment
-   branches allow only `main`. Add required reviewers if your plan has them for private repositories: then nobody deploys
-   alone. Add the [settings](#settings) as variables of this environment, not of the repository, where more people can
+   branches allow only `main`. If your plan has required reviewers for private repositories, add them, turn on *Prevent
+   self-review*, and turn off the bypass for administrators: then nobody deploys alone. Add the [settings](#settings) as variables of this environment, not of the repository, where more people can
    change them. For a first deployment, add the Ticketing API key as the environment secret `TICKETING_API_KEY`.
 
 5. **Turn it on, last.** Add the repository variable (not an environment one) `TAAS_DEPLOY_ENABLED` with the value `true`.
@@ -108,14 +113,14 @@ Variables on the environment `taas-mcp`:
 | `AZURE_TENANT_ID` | **Required.** Entra tenant, of the subscription and of the people who use the server | |
 | `AZURE_SUBSCRIPTION_ID` | **Required.** Azure subscription | |
 | `AZURE_RESOURCE_GROUP` | **Required.** An existing resource group. Its region is where everything goes | `ResourceGroup`, `Location` |
-| `TAAS_ENTRA_CLIENT_ID` | **Required.** Application ID of the server's own app registration (step 2) | `EntraClientId` |
+| `TAAS_ENTRA_CLIENT_ID` | **Required.** Application ID of the server's own app registration, `taas-mcp-server` unless you named it otherwise (step 2) | `EntraClientId` |
 | `TAAS_EXTERNAL_EMAIL_DOMAINS` | **Required.** Email domains allowed for people outside the assignee list, such as `contoso.com`, or `*` for any | `ExternalEmailDomains` |
 | `TAAS_NAME_PREFIX` | Start of the resource names, 3 to 12 lowercase letters or digits. Default: `taasmcp` | `NamePrefix` |
 | `TAAS_ENVIRONMENT` | Next part of the resource names, 2 to 8 lowercase letters or digits. Default: `prod` | `EnvironmentName` (default `test`) |
 | `TAAS_TICKETING_REGION` | The help desk's region at the vendor: `US`, `EU` or `AUS`. Default: `US` | `TicketingRegion` |
 | `TAAS_DEFAULT_TIME_ZONE_ID` | Default: `America/Chicago` | `DefaultTimeZoneId` |
 | `TAAS_MIN_REPLICAS` | `1` keeps the server running, at a cost; `0` lets it stop when idle. Default: `0` | `MinReplicas` |
-| `TAAS_PUBLIC_BASE_URL` | Your own domain, if the server has one | |
+| `TAAS_PUBLIC_BASE_URL` | Your own domain, if the server has one. A deployment can [remove a domain](#if-the-server-is-already-deployed) bound to the app | |
 | `TAAS_SERVICE_ACCOUNT_ID` | Who changes by callers without a signed-in person are attributed to: Entra object ID | `ServiceAccountId` |
 | `TAAS_SERVICE_ACCOUNT_NAME` | The same account's name | `ServiceAccountName` |
 | `TAAS_SERVICE_ACCOUNT_EMAIL` | The same account's email | `ServiceAccountEmail` |
